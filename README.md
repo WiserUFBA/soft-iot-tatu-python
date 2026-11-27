@@ -22,6 +22,8 @@ Ready-to-use `sensors.py` files for Grove hardware are in [`src/sensorsExamples/
 |------|----------|----------------|
 | [`sensors_rpi4_grove.py`](src/sensorsExamples/sensors_rpi4_grove.py) | RPi4 + Grove Base HAT | `temperatureSensor`, `humiditySensor`, `lightSensor`, `soundSensor`, `ultrasonicSensor`, `vocSensor`, `noxSensor` |
 | [`sensors_rpi_zero_grove.py`](src/sensorsExamples/sensors_rpi_zero_grove.py) | RPi Zero W 2 + Grove Base HAT | `temperatureSensor`, `humiditySensor`, `lightSensor`, `soundSensor`, `ultrasonicSensor` |
+| [`sensors_pi_ambiental.py`](src/sensorsExamples/sensors_pi_ambiental.py) | RPi4 or Pi Zero 2 W + Grove Base HAT (profile `pi-ambiental`) | `temperatureSensor`, `humiditySensor`, `lightSensor`, `loudnessSensor`, `vocSensor`, `noxSensor` |
+| [`sensors_pi_seguranca.py`](src/sensorsExamples/sensors_pi_seguranca.py) | RPi4 or Pi Zero 2 W + Grove Base HAT (profile `pi-seguranca`) | `flameSensor`, `gasSensor` |
 
 Install Grove HAT dependencies before using these examples:
 

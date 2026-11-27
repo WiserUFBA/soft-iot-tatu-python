@@ -8,10 +8,39 @@ from time import sleep
 
 _threads = {}  # thread_id -> (thread, stop_event)
 _threads_lock = threading.Lock()
+_default_flows_started = False
 
 
 def _make_thread_id(method, device, sensor):
     return f"{method}_{device}_{sensor}"
+
+
+class _LocalRequest:
+    """A defaultFlows item shaped like the MQTT message tatu.main expects."""
+
+    def __init__(self, topic, payload):
+        self.topic = topic
+        self.payload = payload
+
+
+def start_default_flows(obj):
+    """Start the FLOW/EVENT requests listed in config.json's defaultFlows.
+
+    Each item is handled as if it had arrived on the REQ topic; an item without
+    "sensor" covers the whole device. Runs once per process (once per boot), not
+    on every reconnection, so running windows are not reset.
+    """
+    global _default_flows_started
+    if _default_flows_started:
+        return
+    topic = obj["topicPrefix"] + obj["deviceName"] + obj["topicReq"]
+    for item in obj.get("defaultFlows", []):
+        if not isinstance(item, dict) or item.get("method") not in ("FLOW", "EVENT"):
+            print("defaultFlows: ignoring item (only FLOW and EVENT): " + json.dumps(item))
+            continue
+        print("defaultFlows: starting " + json.dumps(item))
+        init_sensor(obj, item, _LocalRequest(topic, json.dumps(item).encode()))
+    _default_flows_started = True
 
 
 def on_connect(mqttc, obj, flags, rc):
@@ -21,6 +50,8 @@ def on_connect(mqttc, obj, flags, rc):
     for sensor in obj["sensors"]:
         print("\t" + sensor["name"])
     print("Topic device subscribed: " + topic)
+    if rc == 0:
+        start_default_flows(obj)
 
 
 def on_message(mqttc, obj, msg):
