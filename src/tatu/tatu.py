@@ -6,6 +6,8 @@ import traceback
 
 # You don't need to change this file. Just change sensors.py and config.json
 
+_NO_VALUE = object()  # marks a sample skipped because the sensor read failed
+
 
 class virtualSensor():
     def __init__(self, idP, deviceName, sensorName, sensorsList, met, topic,
@@ -46,9 +48,26 @@ class virtualSensor():
             self.buildPostAnswerDevice()
         print("Stopping thread " + self.processID)
 
+    def _read_sensor(self, name, failed):
+        """Read one sensor for a FLOW or EVENT task.
+
+        A read error never ends the task (the protocol says FLOW and EVENT run
+        until STOP): the sample is skipped and SENSOR_READ_ERROR is published,
+        once per sensor until `failed` is cleared by the caller.
+        """
+        try:
+            return getattr(sensors, name)()
+        except Exception as e:
+            if name not in failed:
+                failed.add(name)
+                print(traceback.format_exc())
+                self._pub_err("SENSOR_READ_ERROR", f"{name}: {e}")
+            return _NO_VALUE
+
     def buildFlowAnswerDevice(self):
         try:
             sensor_dict = {x["name"]: [] for x in self.sensorsList}
+            failed = set()  # sensors already reported in this window
             collect_deadline = time.monotonic() + self.collectTime
             publish_deadline = time.monotonic() + self.publishTime
 
@@ -63,7 +82,9 @@ class virtualSensor():
                 if now >= collect_deadline:
                     for i in self.sensorsList:
                         sn = i["name"]
-                        sensor_dict[sn].append(getattr(sensors, sn)())
+                        value = self._read_sensor(sn, failed)
+                        if value is not _NO_VALUE:
+                            sensor_dict[sn].append(value)
                     collect_deadline = self._advance(collect_deadline, self.collectTime, now)
 
                 if now >= publish_deadline:
@@ -78,31 +99,37 @@ class virtualSensor():
                     publish_deadline = self._advance(publish_deadline, self.publishTime, now)
                     for name in sensor_dict:
                         sensor_dict[name] = []
+                    failed.clear()
 
         except Exception:
             print(traceback.format_exc())
-            self._pub_err("SENSOR_READ_ERROR", "Error reading sensor")
+            self._pub_err("SENSOR_READ_ERROR", "Error in FLOW task")
 
     def buildEventAnswerDevice(self):
         try:
-            method_fn = getattr(sensors, self.sensorName)
-            value = method_fn()
+            failed = set()  # cleared on the next successful read
+            value = self._read_sensor(self.sensorName, failed)
             header = {
                 "method": "EVENT",
                 "device": self.deviceName,
                 "sensor": self.sensorName,
                 "time": {"collect": self.collectTime, "publish": self.publishTime},
             }
-            # publica valor inicial como referência
-            self.pub_client.publish(self.topic, json.dumps({
-                "header": header,
-                "payload": {"sensors": [{self.sensorName: [value]}]},
-            }))
+            # publica valor inicial como referência (se a leitura inicial falhou,
+            # a primeira leitura boa é publicada como mudança)
+            if value is not _NO_VALUE:
+                self.pub_client.publish(self.topic, json.dumps({
+                    "header": header,
+                    "payload": {"sensors": [{self.sensorName: [value]}]},
+                }))
 
             if self.publishTime == 0:
                 # modo imediato: publica na mudança
                 while not self.stop_event.wait(timeout=self.collectTime):
-                    aux = method_fn()
+                    aux = self._read_sensor(self.sensorName, failed)
+                    if aux is _NO_VALUE:
+                        continue
+                    failed.clear()
                     if aux != value:
                         value = aux
                         self.pub_client.publish(self.topic, json.dumps({
@@ -124,11 +151,13 @@ class virtualSensor():
                     now = time.monotonic()
 
                     if now >= collect_deadline:
-                        aux = method_fn()
-                        if aux != value:
-                            value = aux
-                            if len(buf) < 30:
-                                buf.append(value)
+                        aux = self._read_sensor(self.sensorName, failed)
+                        if aux is not _NO_VALUE:
+                            failed.clear()
+                            if aux != value:
+                                value = aux
+                                if len(buf) < 30:
+                                    buf.append(value)
                         collect_deadline = self._advance(collect_deadline, self.collectTime, now)
 
                     if now >= publish_deadline:

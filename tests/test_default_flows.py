@@ -23,7 +23,11 @@ RES, REQ, ERR = "dev/%s/RES" % DEV, "dev/%s/REQ" % DEV, "dev/%s/ERR" % DEV
 FAILS = []
 
 SENSORS = '''
+import os
+
 def temperatureSensor():
+    if os.path.exists("temp_fail.txt"):
+        raise RuntimeError("simulated read failure")
     return 25.0
 
 def flameSensor():
@@ -86,6 +90,21 @@ def set_flame(d, v):
         f.write(str(v))
 
 
+def set_temp_fail(d, on):
+    path = os.path.join(d, "temp_fail.txt")
+    if on:
+        open(path, "w").close()
+    elif os.path.exists(path):
+        os.remove(path)
+
+
+def samples(msg, name):
+    for s in msg["payload"]["sensors"]:
+        if name in s:
+            return s[name]
+    return None
+
+
 def main():
     broker = MiniBroker(0)
 
@@ -123,6 +142,23 @@ def main():
     time.sleep(2.5)
     vals = [x["payload"]["sensors"][0]["flameSensor"][0] for x in events(res(t1))]
     check("EVENT publishes on flame on and off (%s)" % vals, vals == [1, 0])
+
+    print("== sensor read error during FLOW (the task must go on until STOP)")
+    t_err = time.monotonic()
+    set_temp_fail(d, True)
+    time.sleep(4.5)
+    set_temp_fail(d, False)
+    time.sleep(4.5)
+    errs = [json.loads(x) for t, x in broker.messages(ERR) if t >= t_err]
+    read_errs = [e for e in errs if e["code"] == "SENSOR_READ_ERROR" and "temperatureSensor" in e.get("message", "")]
+    fl = flows(res(t_err))
+    check("SENSOR_READ_ERROR published for the failing sensor", len(read_errs) >= 1, str(errs))
+    check("error reported once per window, not on every sample (%d)" % len(read_errs), len(read_errs) <= 3)
+    check("FLOW keeps publishing during and after the failure (%d messages)" % len(fl), len(fl) >= 3)
+    check("other sensors keep their samples during the failure",
+          bool(fl) and all(samples(x, "flameSensor") for x in fl))
+    check("temperature samples come back after recovery",
+          bool(fl) and samples(fl[-1], "temperatureSensor") == [25.0] * len(samples(fl[-1], "temperatureSensor") or [0]))
 
     print("== broker connection dropped (reconnection)")
     check("subscriber connection dropped", broker.drop(DEV + "_sub") == 1)
