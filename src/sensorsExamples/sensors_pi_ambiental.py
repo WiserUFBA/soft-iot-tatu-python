@@ -6,8 +6,13 @@
 # Ligações (porta do HAT -> sensor):
 #   D16 (GPIO16) -> DHT22       temperatureSensor (°C) e humiditySensor (%)
 #   A0           -> Light v1.2  lightSensor, contagem do ADC de 0 a 4095
-#   A2           -> Loudness    loudnessSensor, contagem do ADC de 0 a 4095
+#   A2           -> Loudness    loudnessSensor, pico da contagem do ADC em cerca de 1 s, de 0 a 4095
 #   I2C 0x59     -> SGP41       vocSensor e noxSensor, SRAW de 0 a 65535 (-1 durante o aquecimento)
+#
+# O módulo do A2 é o Grove Loudness Sensor, o que tem o trimpot de ganho: em silêncio
+# ele lê perto de 20. O Grove Sound Sensor, parecido e sem trimpot, entrega a onda do
+# som e lê cerca de 2000 em silêncio; não serve para este perfil. Os nós só ficam
+# comparáveis entre si com o trimpot na mesma posição.
 #
 # Sensores no config.json do perfil:
 #   temperatureSensor, humiditySensor, lightSensor, loudnessSensor, vocSensor, noxSensor
@@ -77,24 +82,36 @@ def _adc_read_raw(channel):
 
 _dht = DHT("22", 16)  # DHT22 na D16 (GPIO 16)
 _dht_lock = threading.Lock()
-_DHT_TTL = 3.0  # s; o GET pede temperatura e umidade em sequência, e o DHT22 pede 2 s entre leituras
-_DHT_ATTEMPTS = 5
-_dht_cache = {"humi": None, "temp": None, "ts": 0.0}
+_DHT_TTL = 3.0       # s; o GET e o FLOW pedem temperatura e umidade em sequência: uma leitura serve às duas
+_DHT_INTERVAL = 2.0  # s; o DHT22 pede 2 s entre leituras, e uma tentativa feita antes disso falha de novo
+_DHT_ATTEMPTS = 3    # com o intervalo, cerca de 4,5 s no pior caso, dentro da coleta de 10 s do FLOW
+_dht_cache = {"humi": None, "temp": None, "ts": 0.0, "erro": None, "ts_erro": 0.0, "tentativa": None}
 
 
 def _read_dht():
+    """(umidade, temperatura) do DHT22. O resultado, sucesso ou falha, vale por _DHT_TTL."""
     with _dht_lock:
-        if _dht_cache["temp"] is not None and time.monotonic() - _dht_cache["ts"] < _DHT_TTL:
+        agora = time.monotonic()
+        if _dht_cache["temp"] is not None and agora - _dht_cache["ts"] < _DHT_TTL:
             return _dht_cache["humi"], _dht_cache["temp"]
+        if _dht_cache["erro"] is not None and agora - _dht_cache["ts_erro"] < _DHT_TTL:
+            raise RuntimeError(_dht_cache["erro"])
         motivo = ""
         for _ in range(_DHT_ATTEMPTS):
+            if _dht_cache["tentativa"] is not None:
+                espera = _DHT_INTERVAL - (time.monotonic() - _dht_cache["tentativa"])
+                if espera > 0:
+                    time.sleep(espera)
+            _dht_cache["tentativa"] = time.monotonic()
             humi, temp = _dht._read()  # (None, motivo) na falha
             if humi is not None:
                 _dht_cache.update({"humi": round(humi, 1), "temp": round(temp, 1),
-                                   "ts": time.monotonic()})
+                                   "ts": time.monotonic(), "erro": None})
                 return _dht_cache["humi"], _dht_cache["temp"]
             motivo = temp
-        raise RuntimeError("DHT22 sem leitura válida em %d tentativas: %s" % (_DHT_ATTEMPTS, motivo))
+        erro = "DHT22 sem leitura válida em %d tentativas: %s" % (_DHT_ATTEMPTS, motivo)
+        _dht_cache.update({"erro": erro, "ts_erro": time.monotonic()})
+        raise RuntimeError(erro)
 
 
 # ── SGP41 ────────────────────────────────────────────────────────────────────
@@ -167,8 +184,22 @@ def lightSensor():
     return _adc_read_raw(0)
 
 
+_LOUDNESS_SAMPLES = 20     # leituras do A2 a cada coleta, em cerca de 1 s
+_LOUDNESS_INTERVAL = 0.05  # s entre as leituras
+
+
 def loudnessSensor():
-    return _adc_read_raw(2)
+    """Pico do ruído em cerca de 1 s: a maior das 20 leituras do A2, de 0 a 4095.
+
+    O Loudness Sensor entrega o envelope do som, e um som curto (uma palma, uma porta)
+    aparece em poucas leituras. Uma leitura só, no instante da coleta, quase nunca o pega.
+    """
+    pico = 0
+    for i in range(_LOUDNESS_SAMPLES):
+        if i:
+            time.sleep(_LOUDNESS_INTERVAL)
+        pico = max(pico, _adc_read_raw(2))
+    return pico
 
 
 def vocSensor():
