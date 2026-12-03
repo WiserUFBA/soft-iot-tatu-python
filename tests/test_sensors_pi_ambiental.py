@@ -2,13 +2,15 @@
 
     python3 tests/test_sensors_pi_ambiental.py
 
-Stubs replace smbus2 and grove, and a fake clock replaces time.sleep and
-time.monotonic in the main thread, so the test needs no Raspberry Pi and takes
-under a second. Exit code 1 on failure.
+A stub replaces smbus2, a fake replaces each measurement of the kernel dht11
+driver (the real read is checked against a fake sysfs folder), and a fake clock
+replaces time.sleep and time.monotonic in the main thread, so the test needs no
+Raspberry Pi and takes under a second. Exit code 1 on failure.
 """
 import importlib.util
 import os
 import sys
+import tempfile
 import threading
 import time as real_time
 import types
@@ -78,32 +80,30 @@ class FakeBus:
 
 
 class FakeDHT:
-    results = []  # (humi, temp) or (None, reason), in order
-    calls = []    # fake clock at each _read
+    """Stands for _dht_read_iio: one measurement of the kernel driver."""
+    results = []  # (humi, temp) or an OSError, in order
+    calls = []    # fake clock at each measurement
 
-    def __init__(self, dht_type, pin):
-        pass
-
-    def _read(self):
+    @staticmethod
+    def read():
         FakeDHT.calls.append(CLOCK.now)
-        if FakeDHT.results:
-            return FakeDHT.results.pop(0)
-        return None, "checksum error!"
+        r = FakeDHT.results.pop(0) if FakeDHT.results else OSError(5, "Input/output error")
+        if isinstance(r, OSError):
+            raise r
+        return r
 
 
 smbus2 = types.ModuleType("smbus2")
 smbus2.SMBus = FakeBus
 smbus2.i2c_msg = types.SimpleNamespace(write=lambda addr, data: None, read=lambda addr, n: None)
-grove = types.ModuleType("grove")
-grove_dht = types.ModuleType("grove.grove_temperature_humidity_sensor")
-grove_dht.DHT = FakeDHT
-sys.modules.update({"smbus2": smbus2, "grove": grove,
-                    "grove.grove_temperature_humidity_sensor": grove_dht})
+sys.modules["smbus2"] = smbus2
 
 spec = importlib.util.spec_from_file_location("sensors_pi_ambiental", MODULE)
 amb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(amb)
 amb.time = CLOCK
+real_dht_read_iio = amb._dht_read_iio
+amb._dht_read_iio = FakeDHT.read
 
 
 def reset():
@@ -127,7 +127,7 @@ check("lightSensor still reads A0 (0x10) once", amb.lightSensor() == 4 and FakeB
 
 # DHT22: a failed attempt is retried only 2 s later
 reset()
-FakeDHT.results = [(None, "checksum error!"), (55.04, 23.46)]
+FakeDHT.results = [OSError(110, "Connection timed out"), (55.04, 23.46)]
 t = amb.temperatureSensor()
 h = amb.humiditySensor()
 check("DHT22 recovers on the second attempt", (t, h) == (23.5, 55.0))
@@ -142,7 +142,8 @@ try:
     amb.temperatureSensor()
 except RuntimeError as e:
     err = str(e)
-check("DHT22 raises after 3 attempts", err is not None and "3 tentativas" in err)
+check("DHT22 raises after 3 attempts, with the reason of the last one",
+      err is not None and "3 tentativas" in err and err.endswith("Input/output error"))
 check("DHT22 attempts are 2 s apart",
       len(FakeDHT.calls) == 3
       and all(b - a >= 2.0 for a, b in zip(FakeDHT.calls, FakeDHT.calls[1:])))
@@ -159,6 +160,34 @@ check("humiditySensor reuses the failure without reading again",
 CLOCK.now += amb._DHT_TTL + 0.1
 FakeDHT.results = [(60.0, 24.0)]
 check("DHT22 reads again after the cache expires", amb.temperatureSensor() == 24.0)
+
+# the real read: finds the driver folder by its name and converts the thousandths
+with tempfile.TemporaryDirectory() as iio:
+    # on the Pi the folders are iio:device0, iio:device1...; ':' is not valid in Windows names
+    folders = {"device0": {"name": "other-adc\n"},
+               "device1": {"name": "dht11@10\n", "in_temp_input": "25300\n",
+                           "in_humidityrelative_input": "57100\n"}}
+    for folder, files in folders.items():
+        os.mkdir(os.path.join(iio, folder))
+        for name, text in files.items():
+            with open(os.path.join(iio, folder, name), "w") as f:
+                f.write(text)
+    amb._DHT_IIO, amb._dht_dir = iio, None
+    check("driver read finds dht11 among the IIO devices and converts the thousandths",
+          real_dht_read_iio() == (57.1, 25.3) and amb._dht_dir.endswith("device1"))
+
+# no driver: a clear error that names the config.txt line, without retries
+with tempfile.TemporaryDirectory() as iio:
+    amb._DHT_IIO, amb._dht_dir = iio, None
+    amb._dht_read_iio = real_dht_read_iio
+    reset()
+    err = None
+    try:
+        amb.temperatureSensor()
+    except RuntimeError as e:
+        err = str(e)
+    check("without the driver the error names dtoverlay=dht11,gpiopin=16",
+          err is not None and "dtoverlay=dht11,gpiopin=16" in err and not CLOCK.sleeps)
 
 print("\n%d failure(s)" % len(FAILS) if FAILS else "\nall ok")
 sys.exit(1 if FAILS else 0)
