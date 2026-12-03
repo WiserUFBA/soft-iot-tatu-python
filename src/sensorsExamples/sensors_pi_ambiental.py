@@ -85,7 +85,7 @@ def _adc_read_raw(channel):
 
 # ── DHT22 ────────────────────────────────────────────────────────────────────
 
-_DHT_IIO = "/sys/bus/iio/devices"  # o driver dht11 cria aqui um iio:deviceN com name "dht11@10"
+_DHT_IIO = "/sys/bus/iio/devices"  # o driver dht11 cria aqui um iio:deviceN cujo name contém "dht11"
 _dht_dir = None      # pasta do DHT22 no IIO, achada na primeira leitura
 _dht_lock = threading.Lock()
 _DHT_TTL = 3.0       # s; o GET e o FLOW pedem temperatura e umidade em sequência: uma leitura serve às duas
@@ -98,7 +98,7 @@ def _dht_find():
     for pasta in sorted(glob.glob(_DHT_IIO + "/*")):
         try:
             with open(pasta + "/name") as f:
-                if f.read().startswith("dht11"):
+                if "dht11" in f.read():
                     return pasta
         except OSError:
             pass
