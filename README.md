@@ -87,14 +87,17 @@ The SGP41 needs ~10 s of conditioning before producing stable readings. Returns 
 
 SRAW values (0–65535) are raw signals. VOC/NOx indices (0–500) require the Sensirion Gas Index Algorithm, applied server-side.
 
-### DHT22 library — grove, not adafruit
+### DHT22: kernel driver in `sensors_pi_ambiental.py`
 
-The examples use `grove.grove_temperature_humidity_sensor.DHT`, not `adafruit_dht`. The adafruit library conflicts with Grove Base HAT GPIO on RPi:
+`sensors_pi_ambiental.py` reads the DHT22 through the kernel `dht11` driver (it handles the DHT22 too), enabled by one line in `/boot/firmware/config.txt` and a reboot:
 
-```python
-from grove.grove_temperature_humidity_sensor import DHT
-_dht = DHT("22", 16)   # DHT22 on GPIO 16 (port D16)
 ```
+dtoverlay=dht11,gpiopin=16
+```
+
+GPIO 16 is port D16 of the HAT. The driver times each pulse by interrupt and exposes the reading in `/sys/bus/iio/devices/iio:deviceN/` (`in_temp_input` and `in_humidityrelative_input`, in thousandths). The `instalar_no.sh` script of iot-infrastructure adds the line for the `pi-ambiental` profile.
+
+The older examples (`sensors_rpi4_grove.py`, `sensors_rpi_zero_grove.py`) still use `grove.grove_temperature_humidity_sensor.DHT`, which times the pulses by counting loop iterations in Python. Read alone on an RPi4 and on a Pi Zero 2 W (IC/UFBA, 2026-12-03), it failed in 22 to 42% of the attempts, every 2 or 5 s; the kernel driver failed in 1 of 240 readings, every 5 s, on the same nodes and sensors. The adafruit library (`adafruit_dht`) is not used: it conflicts with Grove Base HAT GPIO on RPi.
 
 ---
 

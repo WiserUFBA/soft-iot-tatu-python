@@ -1,10 +1,12 @@
 # sensors.py: perfil pi-ambiental (Fase 1), RPi4 e Pi Zero 2 W com Grove Base HAT
 #
 # O run.sh do perfil liga este arquivo como src/tatu/sensors.py.
-# Dependências: seeed-python-grove (instalado pelo setup-node.sh) e smbus2.
+# Dependências: smbus2 e o driver dht11 do kernel, ativado por
+# dtoverlay=dht11,gpiopin=16 no /boot/firmware/config.txt (o instalar_no.sh do
+# iot-infrastructure acrescenta a linha; vale depois de um reboot).
 #
 # Ligações (porta do HAT -> sensor):
-#   D16 (GPIO16) -> DHT22       temperatureSensor (°C) e humiditySensor (%)
+#   D16 (GPIO16) -> DHT22       temperatureSensor (°C) e humiditySensor (%), pelo driver do kernel
 #   A0           -> Light v1.2  lightSensor, contagem do ADC de 0 a 4095
 #   A2           -> Loudness    loudnessSensor, pico da contagem do ADC em cerca de 1 s, de 0 a 4095
 #   I2C 0x59     -> SGP41       vocSensor e noxSensor, SRAW de 0 a 65535 (-1 durante o aquecimento)
@@ -21,11 +23,14 @@
 # SENSOR_READ_ERROR. Um sensor analógico desconectado não é detectável: o ADC lê
 # o pino flutuando.
 #
-# Por que o ADC e o DHT22 não usam direto as classes da Seeed:
+# Por que o ADC e o DHT22 não usam as classes da Seeed (grove.py):
 #   - grove.adc.ADC chama sys.exit(2) quando a leitura I2C falha, o que derruba o
 #     TATU inteiro; aqui o registrador é lido com smbus2, e a falha vira exceção.
-#   - DHT.read() devolve a última leitura válida (0.0 na primeira) quando as
-#     tentativas falham; aqui se usa DHT._read(), que devolve None na falha.
+#   - grove_temperature_humidity_sensor.DHT mede os pulsos do DHT22 contando voltas
+#     de laço em Python, e qualquer pausa de microssegundos estraga a leitura. Lendo
+#     isolado (sem o TATU), falhou em 22 a 42% das tentativas no RPi4 e no Zero em
+#     03/12/2026; com o driver do kernel, que marca cada pulso por interrupção, falhou
+#     em 1 de 240 leituras, a cada 5 s, nos mesmos nós e sensores.
 #
 # O ADC do HAT responde em 0x08 (MM32, o do nó de referência) ou 0x04 (STM32 e
 # HAT do Zero); o endereço é detectado na primeira leitura.
@@ -33,11 +38,11 @@
 # Base: sensors_rpi4_grove.py (DHT22 e SGP41 validados no IC em 2026-09-09).
 # Validação em hardware: WiserUFBA/iot-infrastructure#29.
 
+import glob
 import threading
 import time
 
 import smbus2
-from grove.grove_temperature_humidity_sensor import DHT
 
 _I2C_BUS = 1
 _i2c_lock = threading.Lock()  # uma transação I2C por vez (ADC e SGP41)
@@ -80,12 +85,39 @@ def _adc_read_raw(channel):
 
 # ── DHT22 ────────────────────────────────────────────────────────────────────
 
-_dht = DHT("22", 16)  # DHT22 na D16 (GPIO 16)
+_DHT_IIO = "/sys/bus/iio/devices"  # o driver dht11 cria aqui um iio:deviceN cujo name contém "dht11"
+_dht_dir = None      # pasta do DHT22 no IIO, achada na primeira leitura
 _dht_lock = threading.Lock()
 _DHT_TTL = 3.0       # s; o GET e o FLOW pedem temperatura e umidade em sequência: uma leitura serve às duas
-_DHT_INTERVAL = 2.0  # s; o DHT22 pede 2 s entre leituras, e uma tentativa feita antes disso falha de novo
+_DHT_INTERVAL = 2.0  # s; o DHT22 pede 2 s entre medições, e uma tentativa feita antes disso falha de novo
 _DHT_ATTEMPTS = 3    # com o intervalo, cerca de 4,5 s no pior caso, dentro da coleta de 10 s do FLOW
 _dht_cache = {"humi": None, "temp": None, "ts": 0.0, "erro": None, "ts_erro": 0.0, "tentativa": None}
+
+
+def _dht_find():
+    for pasta in sorted(glob.glob(_DHT_IIO + "/*")):
+        try:
+            with open(pasta + "/name") as f:
+                if "dht11" in f.read():
+                    return pasta
+        except OSError:
+            pass
+    raise RuntimeError("DHT22: driver dht11 do kernel não carregado; falta dtoverlay=dht11,gpiopin=16 "
+                       "no /boot/firmware/config.txt e um reboot")
+
+
+def _dht_read_iio():
+    """(umidade, temperatura) de uma medição do driver; OSError quando a medição falha."""
+    global _dht_dir
+    if _dht_dir is None:
+        _dht_dir = _dht_find()
+    # Os valores vêm em milésimos. A umidade lida logo depois da temperatura é da mesma
+    # medição: o driver guarda o resultado por 2 s.
+    with open(_dht_dir + "/in_temp_input") as f:
+        temp = int(f.read()) / 1000
+    with open(_dht_dir + "/in_humidityrelative_input") as f:
+        humi = int(f.read()) / 1000
+    return humi, temp
 
 
 def _read_dht():
@@ -103,12 +135,14 @@ def _read_dht():
                 if espera > 0:
                     time.sleep(espera)
             _dht_cache["tentativa"] = time.monotonic()
-            humi, temp = _dht._read()  # (None, motivo) na falha
-            if humi is not None:
-                _dht_cache.update({"humi": round(humi, 1), "temp": round(temp, 1),
-                                   "ts": time.monotonic(), "erro": None})
-                return _dht_cache["humi"], _dht_cache["temp"]
-            motivo = temp
+            try:
+                humi, temp = _dht_read_iio()
+            except OSError as e:  # ETIMEDOUT: o sensor não respondeu; EIO: dados ou checksum inválidos
+                motivo = e.strerror or str(e)
+                continue
+            _dht_cache.update({"humi": round(humi, 1), "temp": round(temp, 1),
+                               "ts": time.monotonic(), "erro": None})
+            return _dht_cache["humi"], _dht_cache["temp"]
         erro = "DHT22 sem leitura válida em %d tentativas: %s" % (_DHT_ATTEMPTS, motivo)
         _dht_cache.update({"erro": erro, "ts_erro": time.monotonic()})
         raise RuntimeError(erro)
