@@ -58,6 +58,25 @@ Edit `config.json`:
 - Started once per process run (once per boot). Broker reconnections do not restart or duplicate them.
 - Messages on `RES` are identical to those of a requested FLOW or EVENT. Invalid items publish the usual errors on `ERR` (`INVALID_PARAMS`, `SENSOR_NOT_FOUND`); items with another method are ignored.
 - A FLOW or EVENT request for the same sensor replaces the default task, and STOP ends it, until the next boot.
+
+#### Presence (HEARTBEAT)
+
+After each connection to the broker, the device publishes on `{topicPrefix}{deviceName}/HEARTBEAT`, retained and with QoS 1:
+
+```json
+{"device": "rpi4-grove-01", "status": "ok"}
+```
+
+On the same connection it leaves a Last Will on the same topic, also retained and with QoS 1:
+
+```json
+{"device": "rpi4-grove-01", "status": "error", "reason": "offline"}
+```
+
+- The broker publishes the Last Will when the connection ends without DISCONNECT: process killed, device hung, no power or no network. With the 60 s keepalive it comes at most 90 s after the failure; if the process dies and the system closes the socket, right away (`systemctl stop`, `kill -9`).
+- On the next connection the `ok` replaces the retained `offline`. A subscriber to `dev/+/HEARTBEAT` gets the current state of every device as soon as it subscribes.
+- The optional key `topicHeartbeat` changes the suffix (default `/HEARTBEAT`), like `topicReq`, `topicRes` and `topicErr`.
+- To clear the retained state of a device taken out of service: `mosquitto_pub -r -n -t dev/<deviceName>/HEARTBEAT`.
 - Without `defaultFlows`, nothing starts until a request arrives.
 
 The end-to-end test runs `main.py` against a minimal local broker: `python3 tests/test_default_flows.py` (needs `paho-mqtt`).
@@ -81,6 +100,7 @@ python3 main.py
 All requests are JSON published to `{topicPrefix}{deviceName}{topicReq}/...`.
 All responses are published to `{topicPrefix}{deviceName}{topicRes}`.
 Errors are published to `{topicPrefix}{deviceName}{topicErr}`.
+Presence is published to `{topicPrefix}{deviceName}/HEARTBEAT` (see Presence above).
 
 ### GET — one-shot read
 

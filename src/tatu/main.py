@@ -23,6 +23,14 @@ class _LocalRequest:
         self.payload = payload
 
 
+def _heartbeat_topic(obj):
+    return obj["topicPrefix"] + obj["deviceName"] + obj.get("topicHeartbeat", "/HEARTBEAT")
+
+
+def _offline_payload(obj):
+    return json.dumps({"device": obj["deviceName"], "status": "error", "reason": "offline"})
+
+
 def start_default_flows(obj):
     """Start the FLOW/EVENT requests listed in config.json's defaultFlows.
 
@@ -51,6 +59,9 @@ def on_connect(mqttc, obj, flags, rc):
         print("\t" + sensor["name"])
     print("Topic device subscribed: " + topic)
     if rc == 0:
+        # Presence: "ok" retained replaces the "offline" Last Will left by a previous connection.
+        mqttc.publish(_heartbeat_topic(obj), json.dumps({"device": obj["deviceName"], "status": "ok"}),
+                      qos=1, retain=True)
         start_default_flows(obj)
 
 
@@ -134,6 +145,9 @@ while True:
 
     sub_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, deviceName + "_sub", protocol=mqtt.MQTTv31)
     sub_client.username_pw_set(mqttUsername, mqttPassword)
+    # The broker publishes this if the connection ends without DISCONNECT
+    # (process killed, device hung, no power or no network).
+    sub_client.will_set(_heartbeat_topic(data), _offline_payload(data), qos=1, retain=True)
     sub_client.user_data_set(data)
     sub_client.on_connect = on_connect
     sub_client.on_message = on_message
