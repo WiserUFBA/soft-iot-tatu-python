@@ -85,7 +85,7 @@ On the same connection it leaves a Last Will on the same topic, also retained an
 
 Each name in `sensors` must match a function in `sensors.py`. See `sensorsExamples/` for hardware-specific examples.
 
-`sensors_pi_ambiental.py` has a test with fake hardware (no Raspberry Pi needed): `python3 tests/test_sensors_pi_ambiental.py`.
+`sensors_pi_grove.py`, the file of the Raspberry nodes of iot-infrastructure, has a test with fake hardware (no Raspberry Pi needed): `python3 tests/test_sensors_pi_grove.py`.
 
 ### 3. Run
 

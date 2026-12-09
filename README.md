@@ -22,8 +22,8 @@ Ready-to-use `sensors.py` files for Grove hardware are in [`src/sensorsExamples/
 |------|----------|----------------|
 | [`sensors_rpi4_grove.py`](src/sensorsExamples/sensors_rpi4_grove.py) | RPi4 + Grove Base HAT | `temperatureSensor`, `humiditySensor`, `lightSensor`, `soundSensor`, `ultrasonicSensor`, `vocSensor`, `noxSensor` |
 | [`sensors_rpi_zero_grove.py`](src/sensorsExamples/sensors_rpi_zero_grove.py) | RPi Zero W 2 + Grove Base HAT | `temperatureSensor`, `humiditySensor`, `lightSensor`, `soundSensor`, `ultrasonicSensor` |
-| [`sensors_pi_ambiental.py`](src/sensorsExamples/sensors_pi_ambiental.py) | RPi4 or Pi Zero 2 W + Grove Base HAT (profile `pi-ambiental`) | `temperatureSensor`, `humiditySensor`, `lightSensor`, `loudnessSensor`, `vocSensor`, `noxSensor` |
-| [`sensors_pi_seguranca.py`](src/sensorsExamples/sensors_pi_seguranca.py) | RPi4 or Pi Zero 2 W + Grove Base HAT (profile `pi-seguranca`) | `flameSensor`, `gasSensor` |
+| [`sensors_pi_grove.py`](src/sensorsExamples/sensors_pi_grove.py) | RPi4 or Pi Zero 2 W + Grove Base HAT (profiles `pi-ambiental` and `pi-seguranca`) | any of `flameSensor`, `temperatureSensor`, `humiditySensor`, `lightSensor`, `loudnessSensor`, `gasSensor`, `vocSensor`, `noxSensor`, by the modules of the node |
+| [`sensors_pi_ambiental.py`](src/sensorsExamples/sensors_pi_ambiental.py), [`sensors_pi_seguranca.py`](src/sensorsExamples/sensors_pi_seguranca.py) | the same | thin wrappers of `sensors_pi_grove.py`, kept for nodes installed before it |
 
 Install Grove HAT dependencies before using these examples:
 
@@ -87,15 +87,39 @@ The SGP41 needs ~10 s of conditioning before producing stable readings. Returns 
 
 SRAW values (0–65535) are raw signals. VOC/NOx indices (0–500) require the Sensirion Gas Index Algorithm, applied server-side.
 
-### DHT22: kernel driver in `sensors_pi_ambiental.py`
+### Modules of a node in `sensors_pi_grove.py`
 
-`sensors_pi_ambiental.py` reads the DHT22 through the kernel `dht11` driver (it handles the DHT22 too), enabled by one line in `/boot/firmware/config.txt` and a reboot:
+One file serves every Raspberry node of the Phase 1. The `config.json` of the node lists the Grove modules mounted on it, and each module has a fixed port, the same on the RPi4 HAT and on the Zero HAT:
+
+| Module | Port | TATU variables |
+|---|---|---|
+| `flame` | D5 | `flameSensor` (1 with a flame, 0 without) |
+| `dht22` | D16 | `temperatureSensor` (°C), `humiditySensor` (%) |
+| `light` | A0 | `lightSensor` (ADC count, 0 to 4095) |
+| `loudness` | A2 | `loudnessSensor` (peak ADC count in about 1 s) |
+| `temperature-v1.2` | A2 | `temperatureSensor` (°C, Seeed formula plus the `temperatureOffset` of the unit) |
+| `mq2` | A4 | `gasSensor` (ADC count, 0 to 4095) |
+| `sgp41` | I2C 0x59 | `vocSensor`, `noxSensor` (SRAW, 0 to 65535) |
+
+```json
+"modulos": ["flame", "mq2", "temperature-v1.2", "light"],
+"pendentes": ["light"],
+"temperatureOffset": 0.0
+```
+
+`pendentes` lists modules configured but not mounted yet: their variables raise, and TATU publishes an empty list and `SENSOR_READ_ERROR` instead of the value of a floating ADC pin. `loudness` and `temperature-v1.2` share A2, and `dht22` and `temperature-v1.2` publish the same variable, so a node with either pair does not start. The `instalar_no.sh` script of iot-infrastructure writes the three fields from its `devices/inventory.yml`. Without `modulos` (a node installed before this file), the modules come from the names in `sensors`, with the DHT22 for `temperatureSensor`.
+
+The Temperature Sensor v1.2 uses the same conversion as the `esp-temperatura` profile of soft-iot-tatu-upython. On the HAT, at 3.3 V, it did not saturate up to 34 °C (iot-infrastructure#25).
+
+### DHT22: kernel driver in `sensors_pi_grove.py`
+
+`sensors_pi_grove.py` reads the DHT22 through the kernel `dht11` driver (it handles the DHT22 too), enabled by one line in `/boot/firmware/config.txt` and a reboot:
 
 ```
 dtoverlay=dht11,gpiopin=16
 ```
 
-GPIO 16 is port D16 of the HAT. The driver times each pulse by interrupt and exposes the reading in `/sys/bus/iio/devices/iio:deviceN/` (`in_temp_input` and `in_humidityrelative_input`, in thousandths). The `instalar_no.sh` script of iot-infrastructure adds the line for the `pi-ambiental` profile.
+GPIO 16 is port D16 of the HAT. The driver times each pulse by interrupt and exposes the reading in `/sys/bus/iio/devices/iio:deviceN/` (`in_temp_input` and `in_humidityrelative_input`, in thousandths). The `instalar_no.sh` script of iot-infrastructure adds the line on every Raspberry node.
 
 The older examples (`sensors_rpi4_grove.py`, `sensors_rpi_zero_grove.py`) still use `grove.grove_temperature_humidity_sensor.DHT`, which times the pulses by counting loop iterations in Python. Read alone on an RPi4 and on a Pi Zero 2 W (IC/UFBA, 2026-12-03), it failed in 22 to 42% of the attempts, every 2 or 5 s; the kernel driver failed in 1 of 240 readings, every 5 s, on the same nodes and sensors. The adafruit library (`adafruit_dht`) is not used: it conflicts with Grove Base HAT GPIO on RPi.
 
