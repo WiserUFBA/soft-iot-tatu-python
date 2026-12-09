@@ -1,7 +1,9 @@
 """Minimal MQTT broker for tests (QoS 0, MQTT 3.1 and 3.1.1, no persistence).
 
-Records every PUBLISH in `log` as (time, topic, payload) and can drop the
-connection of a client id (`drop`) to simulate a network failure.
+Records every PUBLISH in `log` as (time, topic, payload), keeps the last
+retained payload of each topic in `retained`, publishes the Last Will of a
+connection that ends without DISCONNECT and can drop the connection of a
+client id (`drop`) to simulate a network failure.
 Pass port 0 to pick a free port; the chosen one is in `port`.
 """
 import socket
@@ -60,6 +62,7 @@ class MiniBroker:
     def __init__(self, port):
         self.port = port
         self.log = []
+        self.retained = {}
         self._lock = threading.Lock()
         self._clients = {}  # sock -> {"id": str, "subs": [filters]}
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -76,7 +79,7 @@ class MiniBroker:
             except OSError:
                 return
             with self._lock:
-                self._clients[sock] = {"id": "", "subs": []}
+                self._clients[sock] = {"id": "", "subs": [], "will": None}
             threading.Thread(target=self._serve, args=(sock,), daemon=True).start()
 
     def _send(self, sock, data):
@@ -92,10 +95,17 @@ class MiniBroker:
                 ptype = first >> 4
                 if ptype == 1:  # CONNECT
                     _, i = _str(body, 0)
+                    flags = body[i + 1]
                     i += 1 + 1 + 2  # level, flags, keepalive
-                    cid, _ = _str(body, i)
+                    cid, i = _str(body, i)
+                    will = None
+                    if flags & 0x04:
+                        wtopic, i = _str(body, i)
+                        n = int.from_bytes(body[i:i + 2], "big")
+                        will = (wtopic, body[i + 2:i + 2 + n], bool(flags & 0x20))
                     with self._lock:
                         self._clients[sock]["id"] = cid
+                        self._clients[sock]["will"] = will
                     self._send(sock, b"\x20\x02\x00\x00")
                 elif ptype == 3:  # PUBLISH
                     qos = (first >> 1) & 3
@@ -107,6 +117,8 @@ class MiniBroker:
                     payload = body[i:]
                     with self._lock:
                         self.log.append((time.monotonic(), topic, payload))
+                        if first & 1:
+                            self.retained[topic] = payload
                         targets = [s for s, c in self._clients.items()
                                    if any(_match(f, topic) for f in c["subs"])]
                     t = topic.encode()
@@ -128,13 +140,18 @@ class MiniBroker:
                     self._send(sock, b"\xb0\x02" + body[:2])
                 elif ptype == 12:  # PINGREQ
                     self._send(sock, b"\xd0\x00")
-                elif ptype == 14:  # DISCONNECT
+                elif ptype == 14:  # DISCONNECT: no Last Will
+                    with self._lock:
+                        self._clients[sock]["will"] = None
                     break
         except (ConnectionError, OSError):
             pass
         finally:
             with self._lock:
-                self._clients.pop(sock, None)
+                c = self._clients.pop(sock, None)
+            if c and c["will"]:
+                wtopic, wmsg, wretain = c["will"]
+                self.publish(wtopic, wmsg, wretain)
             try:
                 sock.close()
             except OSError:
@@ -160,10 +177,12 @@ class MiniBroker:
         with self._lock:
             return [(t, p) for t, tp, p in self.log if tp == topic]
 
-    def publish(self, topic, payload):
+    def publish(self, topic, payload, retain=False):
         """Publish as if from another client (to send requests to the device)."""
         with self._lock:
             self.log.append((time.monotonic(), topic, payload))
+            if retain:
+                self.retained[topic] = payload
             targets = [s for s, c in self._clients.items()
                        if any(_match(f, topic) for f in c["subs"])]
         t = topic.encode()

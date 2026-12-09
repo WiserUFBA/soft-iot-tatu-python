@@ -3,7 +3,7 @@ minimal local MQTT broker, with fake sensors.
 
     python3 tests/test_default_flows.py
 
-Needs paho-mqtt in the same Python. Takes about 40 s. Exit code 1 on failure.
+Needs paho-mqtt in the same Python. Takes about 50 s. Exit code 1 on failure.
 """
 import json
 import os
@@ -20,6 +20,9 @@ from mini_broker import MiniBroker  # noqa: E402
 
 DEV = "test-node"
 RES, REQ, ERR = "dev/%s/RES" % DEV, "dev/%s/REQ" % DEV, "dev/%s/ERR" % DEV
+HB = "dev/%s/HEARTBEAT" % DEV
+ONLINE = {"device": DEV, "status": "ok"}
+OFFLINE = {"device": DEV, "status": "error", "reason": "offline"}
 FAILS = []
 
 SENSORS = '''
@@ -48,7 +51,7 @@ def check(name, cond, extra=""):
         FAILS.append(name)
 
 
-def make_node(port, default_flows):
+def make_node(port, default_flows, extra=None):
     d = tempfile.mkdtemp(prefix="tatu-py-")
     for f in ("main.py", "tatu.py"):
         shutil.copy(os.path.join(TATU_DIR, f), d)
@@ -64,6 +67,7 @@ def make_node(port, default_flows):
     }
     if default_flows is not None:
         cfg["defaultFlows"] = default_flows
+    cfg.update(extra or {})
     with open(os.path.join(d, "config.json"), "w") as f:
         json.dump(cfg, f)
     return d
@@ -196,6 +200,44 @@ def main():
     m = res(t5)
     check("after reboot the FLOW starts again by itself", len(flows(m)) >= 1)
     check("after reboot the EVENT publishes the initial value again", len(events(m)) == 1)
+    stop(p)
+    shutil.rmtree(d, ignore_errors=True)
+
+    print("== presence (HEARTBEAT with Last Will)")
+
+    def retained(topic):
+        x = broker.retained.get(topic)
+        return json.loads(x) if x else None
+
+    d = make_node(broker.port, None)
+    p = start(d)
+    time.sleep(3)
+    check("HEARTBEAT ok retained after connecting", retained(HB) == ONLINE, str(retained(HB)))
+    t_hb = time.monotonic()
+    check("subscriber connection dropped", broker.drop(DEV + "_sub") == 1)
+    for _ in range(50):
+        time.sleep(0.2)
+        if stdout(d).count("Topic device subscribed") >= 2:
+            break
+    time.sleep(1)
+    seq = [json.loads(x) for t, x in broker.messages(HB) if t >= t_hb]
+    check("dropped connection: broker publishes offline, then the device publishes ok",
+          seq == [OFFLINE, ONLINE], str(seq))
+    check("after reconnecting: HEARTBEAT ok retained", retained(HB) == ONLINE, str(retained(HB)))
+    stop(p)  # like kill -9 or a power cut: the connection ends without DISCONNECT
+    time.sleep(0.5)
+    check("process killed: Last Will offline retained", retained(HB) == OFFLINE, str(retained(HB)))
+    p = start(d)
+    time.sleep(3)
+    check("restarted: HEARTBEAT ok again", retained(HB) == ONLINE, str(retained(HB)))
+    stop(p)
+    shutil.rmtree(d, ignore_errors=True)
+
+    d = make_node(broker.port, None, {"topicHeartbeat": "/PRESENCE"})
+    p = start(d)
+    time.sleep(3)
+    check("topicHeartbeat in config.json changes the topic",
+          retained("dev/%s/PRESENCE" % DEV) == ONLINE, str(broker.retained))
     stop(p)
     shutil.rmtree(d, ignore_errors=True)
 
