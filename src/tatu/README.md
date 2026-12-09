@@ -58,6 +58,9 @@ Edit `config.json`:
 - Started once per process run (once per boot). Broker reconnections do not restart or duplicate them.
 - Messages on `RES` are identical to those of a requested FLOW or EVENT. Invalid items publish the usual errors on `ERR` (`INVALID_PARAMS`, `SENSOR_NOT_FOUND`); items with another method are ignored.
 - A FLOW or EVENT request for the same sensor replaces the default task, and STOP ends it, until the next boot.
+- Without `defaultFlows`, nothing starts until a request arrives.
+
+The end-to-end test runs `main.py` against a minimal local broker: `python3 tests/test_default_flows.py` (needs `paho-mqtt`).
 
 #### Presence (HEARTBEAT)
 
@@ -77,9 +80,6 @@ On the same connection it leaves a Last Will on the same topic, also retained an
 - On the next connection the `ok` replaces the retained `offline`. A subscriber to `dev/+/HEARTBEAT` gets the current state of every device as soon as it subscribes.
 - The optional key `topicHeartbeat` changes the suffix (default `/HEARTBEAT`), like `topicReq`, `topicRes` and `topicErr`.
 - To clear the retained state of a device taken out of service: `mosquitto_pub -r -n -t dev/<deviceName>/HEARTBEAT`.
-- Without `defaultFlows`, nothing starts until a request arrives.
-
-The end-to-end test runs `main.py` against a minimal local broker: `python3 tests/test_default_flows.py` (needs `paho-mqtt`).
 
 ### 2. Implement your sensors
 
