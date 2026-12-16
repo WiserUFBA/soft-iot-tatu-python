@@ -215,6 +215,37 @@ def main():
     os.remove(os.path.join(d, "temp_slow.txt"))
     time.sleep(1.5)
 
+    print("== one connection for requests, answers and tasks")
+    check("the device has a single connection", broker.client_ids() == [DEV + "_sub"], str(broker.client_ids()))
+    broker.refuse(True)
+    t_n = time.monotonic()
+    broker.publish(REQ, json.dumps({"method": "GET", "sensor": "temperatureSensor"}).encode())
+    time.sleep(1)
+    n = len([m for m in res(t_n) if m["header"]["method"] == "GET"])
+    check("a GET is answered even if the broker refuses new connections", n == 1)
+    broker.refuse(False)
+    for payload in (b"[]", b"1", b"{"):
+        broker.publish(REQ, payload)
+    time.sleep(2.5)
+    check("a payload that is not a JSON object is ignored",
+          "Traceback" not in stdout(d).split("ignoring message.")[-1] and broker.client_ids() == [DEV + "_sub"])
+
+    print("== flame changes while the broker is out of reach")
+    broker.refuse(True)
+    broker.drop(DEV + "_sub")
+    time.sleep(1)
+    set_flame(d, 1)
+    time.sleep(3)
+    broker.refuse(False)
+    t_f = time.monotonic()
+    time.sleep(12)
+    vals = [x["payload"]["sensors"][0]["flameSensor"][0] for x in events(res(t_f))]
+    check("the change is published when the connection is back (%s)" % vals, vals == [1])
+    n = len(flows(res(t_f)))
+    check("and the FLOW goes on (%d messages)" % n, n >= 2)
+    set_flame(d, 0)
+    time.sleep(2)
+
     print("== external request and STOP over the default task")
     t3 = time.monotonic()
     broker.publish(REQ, json.dumps({"method": "FLOW", "time": {"collect": 1, "publish": 1}}).encode())

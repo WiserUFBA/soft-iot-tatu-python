@@ -29,7 +29,7 @@ The main process of the node:
 - subscribes to the device's request topic (`{topicPrefix}{deviceName}{topicReq}/#`)
 - receives JSON messages
 - handles STOP by signaling the target task's `StopEvent`
-- creates one daemon thread per TATU operation (GET, FLOW, EVENT, POST)
+- creates one daemon thread per TATU operation (GET, FLOW, EVENT, POST); all of them publish on the connection that receives the requests
 - keeps the FLOW and EVENT tasks in progress: a valid request for the same sensor replaces the previous task; an invalid one only publishes its error
 
 ### `tatu.py`
@@ -115,7 +115,7 @@ Deadlines advance from their previous value (not from current time), so accumula
 
 ## Known limitations
 
-- Each GET/FLOW/EVENT/POST opens its own `pub_client` MQTT connection to the broker — one connection per active operation.
+- While the connection to the broker is down, a FLOW batch that is due is lost. An EVENT change is kept and goes out when the connection is back.
 - An exception in a POST publishes `SENSOR_READ_ERROR` with the actuator name only; the detail appears in the process log.
 - Sensor functions in `sensorsExamples/` may depend on library versions different from what is currently installed — validate before reuse.
 

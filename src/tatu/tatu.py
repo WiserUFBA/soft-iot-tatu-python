@@ -1,4 +1,3 @@
-import paho.mqtt.client as pub
 import sensors
 import json
 import threading
@@ -26,9 +25,14 @@ class StopEvent(threading.Event):
             self.set()
 
     def unless_stopped(self, publish, *args):
+        """Return what publish() returned, or True if the task was stopped."""
         with self._lock:
-            if not self.is_set():
-                publish(*args)
+            return True if self.is_set() else publish(*args)
+
+
+def send(client, topic, obj):
+    """Publish on the connection shared by the whole device. False if it is down."""
+    return client.is_connected() and client.publish(topic, json.dumps(obj)).rc == 0
 
 
 class virtualSensor():
@@ -55,7 +59,7 @@ class virtualSensor():
         self._publish(self.topicError, payload)
 
     def _publish(self, topic, obj):
-        self.stop_event.unless_stopped(self.pub_client.publish, topic, json.dumps(obj))
+        return self.stop_event.unless_stopped(send, self.pub_client, topic, obj)
 
     def _advance(self, deadline, period, now):
         diff = now - deadline
@@ -156,22 +160,25 @@ class virtualSensor():
 
             def publish(values):
                 payload = {"sensors": [{n: v} for n, v in values.items()]}
-                self._publish(self.topic, {"header": header, "payload": payload})
+                return self._publish(self.topic, {"header": header, "payload": payload})
 
+            # Sem conexão, a mudança não se perde: sai na próxima coleta ou janela.
             # publica o valor inicial como referência (um sensor que falhou na leitura
             # inicial sai na primeira leitura boa, como mudança)
             initial = changes()
-            if initial:
-                publish({n: [v] for n, v in initial.items()})
+            if initial and not publish({n: [v] for n, v in initial.items()}):
+                last.clear()
 
             if self.publishTime == 0:
                 # modo imediato: publica na mudança
                 deadline = time.monotonic() + self.collectTime
                 while not self.stop_event.wait(timeout=max(0.0, deadline - time.monotonic())):
                     deadline = self._advance(deadline, self.collectTime, time.monotonic())
+                    sent = dict(last)
                     changed = changes()
-                    if changed:
-                        publish({n: [v] for n, v in changed.items()})
+                    if changed and not publish({n: [v] for n, v in changed.items()}):
+                        last.clear()
+                        last.update(sent)
             else:
                 # modo janela: bufferiza mudanças, publica em lote
                 buf = {n: [] for n in names}
@@ -194,8 +201,7 @@ class virtualSensor():
 
                     if now >= publish_deadline:
                         window = {n: v for n, v in buf.items() if v}
-                        if window:
-                            publish(window)
+                        if window and publish(window):
                             buf = {n: [] for n in names}
                         publish_deadline = self._advance(publish_deadline, self.publishTime, now)
 
@@ -232,10 +238,6 @@ class virtualSensor():
         except Exception:
             print(traceback.format_exc())
             self._pub_err("SENSOR_READ_ERROR", f"Error in POST for {self.sensorName}")
-
-
-def on_disconnect(mqttc, obj, msg):
-    print("disconnected tatu!")
 
 
 def check_request(data, msgJson):
@@ -279,11 +281,8 @@ def check_request(data, msgJson):
     return sensorsList, collect, publish, error
 
 
-def main(data, msg, stop_event):
-    mqttBroker = data["mqttBroker"]
-    mqttPort = data["mqttPort"]
-    mqttUsername = data["mqttUsername"]
-    mqttPassword = data["mqttPassword"]
+def main(data, msg, stop_event, client):
+    """Serve one request, publishing on `client`, the connection that received it."""
     deviceName = data["deviceName"]
     topic = data["topicPrefix"] + deviceName + data["topicRes"]
     topicError = data["topicPrefix"] + deviceName + data["topicErr"]
@@ -308,31 +307,14 @@ def main(data, msg, stop_event):
 
     idP = met + "_" + deviceName + "_" + sensorName
 
-    pub_client = pub.Client(pub.CallbackAPIVersion.VERSION1, client_id="", clean_session=True, protocol=pub.MQTTv31)
-    pub_client.on_disconnect = on_disconnect
-    pub_client.username_pw_set(mqttUsername, mqttPassword)
-    pub_client.connect(mqttBroker, mqttPort, 60)
-    pub_client.loop_start()
-
-    def pub_err(code, message=''):
-        payload = {'code': code}
-        if message:
-            payload['message'] = message
-        pub_client.publish(topicError, json.dumps(payload))
-        time.sleep(0.3)
-
     sensorsList, collect, publish, error = check_request(data, msgJson)
     if error:
-        pub_err(*error)
-        pub_client.loop_stop()
+        send(client, topicError, {"code": error[0], "message": error[1]})
         return
     if met not in ("GET", "FLOW", "EVENT", "POST"):
-        pub_client.loop_stop()
         return
 
     sensor = virtualSensor(idP, deviceName, sensorName, sensorsList, met,
-                            topic, topicError, pub_client, collect, publish, stop_event,
+                            topic, topicError, client, collect, publish, stop_event,
                             post_value=msgJson.get("value"))
     sensor.run()
-    pub_client.loop_stop()
-    pub_client.disconnect()

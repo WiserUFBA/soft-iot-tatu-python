@@ -21,16 +21,18 @@ LOG = []
 
 
 class Client:
-    def __init__(self, *args, **kwargs):
-        pass
+    """The connection of the device: down from `down[0]` to `down[1]` seconds."""
+
+    def __init__(self, clock, down=(0, 0)):
+        self.clock, self.down = clock, down
+
+    def is_connected(self):
+        return not self.down[0] <= self.clock.now < self.down[1]
 
     def publish(self, topic, payload):
+        assert self.is_connected()
         LOG.append((topic, json.loads(payload)))
-
-    def _nothing(self, *args, **kwargs):
-        pass
-
-    username_pw_set = connect = loop_start = loop_stop = disconnect = _nothing
+        return types.SimpleNamespace(rc=0)
 
 
 class Clock:
@@ -63,15 +65,6 @@ def make_stop(tatu, clock, values, seconds, script):
     return Stop()
 
 
-def fake_modules():
-    client = types.ModuleType("paho.mqtt.client")
-    client.Client, client.MQTTv31 = Client, 3
-    client.CallbackAPIVersion = types.SimpleNamespace(VERSION1=1)
-    paho, mqtt = types.ModuleType("paho"), types.ModuleType("paho.mqtt")
-    paho.mqtt, mqtt.client = mqtt, client
-    return {"paho": paho, "paho.mqtt": mqtt, "paho.mqtt.client": client}
-
-
 class Base(unittest.TestCase):
     def setUp(self):
         self.v = {"temperatureSensor": 25.0, "flameSensor": 0}
@@ -95,7 +88,7 @@ class Base(unittest.TestCase):
 
         s.temperatureSensor, s.flameSensor, s.ledActuator = sensor("temperatureSensor"), sensor("flameSensor"), led
         s.notRegistered = led
-        sys.modules.update(fake_modules(), sensors=s)
+        sys.modules["sensors"] = s
         spec = importlib.util.spec_from_file_location("tatu_cpython", SRC)
         self.t = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.t)
@@ -105,14 +98,14 @@ class Base(unittest.TestCase):
             "topicPrefix": "dev/", "topicReq": "/REQ", "topicRes": "/RES", "topicErr": "/ERR",
             "sensors": [{"name": "temperatureSensor"}, {"name": "flameSensor"}, {"name": "ledActuator", "actuator": True}]}
 
-    def req(self, _seconds=0, _script=(), **msg):
+    def req(self, _seconds=0, _script=(), _down=(0, 0), **msg):
         LOG.clear()
         self.clock.now = 0.0
         self.reads.clear()
         self.stop = stop = make_stop(self.t, self.clock, self.v, _seconds, _script)
         request = types.SimpleNamespace(topic="dev/rpi-test/REQ", payload=json.dumps(msg).encode())
         with contextlib.redirect_stdout(io.StringIO()):
-            self.t.main(self.cfg, request, stop)
+            self.t.main(self.cfg, request, stop, Client(self.clock, _down))
         return list(LOG)
 
     def data(self, log):
@@ -282,6 +275,35 @@ class Schedule(Base):
         self.on_read = lambda: setattr(self.clock, "now", self.clock.now + (next(slow, 0) if self.clock.now >= 3 else 0))
         self.req(_seconds=9, method="EVENT", sensor="flameSensor", time={"collect": 1})
         self.assertEqual(self.reads, [0.0, 1.0, 2.0, 3.0, 5.5, 6.0, 7.0, 8.0, 9.0])
+
+
+class ConnectionDown(Base):
+    """Nothing goes out while the connection of the device is down, and no task ends."""
+
+    def test_event_change_goes_out_when_the_connection_is_back(self):
+        log = self.req(_seconds=9, _script={3: {"flameSensor": 1}}, _down=(2.5, 6), method="EVENT",
+                       sensor="flameSensor", time={"collect": 1})
+        self.assertEqual(self.data(log), [[{"flameSensor": [0]}], [{"flameSensor": [1]}]])
+
+    def test_event_change_undone_during_the_outage_is_not_published(self):
+        log = self.req(_seconds=9, _script={3: {"flameSensor": 1}, 5: {"flameSensor": 0}}, _down=(2.5, 6),
+                       method="EVENT", sensor="flameSensor", time={"collect": 1})
+        self.assertEqual(self.data(log), [[{"flameSensor": [0]}]])
+
+    def test_event_initial_value_goes_out_when_the_connection_is_back(self):
+        for time_cfg in ({"collect": 1}, {"collect": 1, "publish": 2}):
+            log = self.req(_seconds=9, _down=(0, 3.5), method="EVENT", sensor="flameSensor", time=time_cfg)
+            self.assertEqual(self.data(log), [[{"flameSensor": [0]}]])
+
+    def test_windowed_event_keeps_the_window(self):
+        log = self.req(_seconds=13, _script={2: {"flameSensor": 1}, 5: {"flameSensor": 2}}, _down=(3.5, 7),
+                       method="EVENT", sensor="flameSensor", time={"collect": 1, "publish": 4})
+        self.assertEqual(self.data(log), [[{"flameSensor": [0]}], [{"flameSensor": [1, 2]}]])
+
+    def test_flow_goes_on_after_the_outage(self):
+        log = self.req(_seconds=10, _down=(3.5, 7), method="FLOW", sensor="flameSensor",
+                       time={"collect": 1, "publish": 2})
+        self.assertEqual(self.data(log), [[{"flameSensor": [0, 0]}]] * 3)  # at 2, 8 and 10 s
 
 
 class StopDuringARead(Base):
