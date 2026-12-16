@@ -128,5 +128,5 @@ The older examples (`sensors_rpi4_grove.py`, `sensors_rpi_zero_grove.py`) still 
 ## Related projects
 
 - [soft-iot-tatu-spec](https://github.com/WiserUFBA/soft-iot-tatu-spec) — canonical protocol specification
-- [soft-iot-tatu-upython](https://github.com/WiserUFBA/soft-iot-tatu-upython) — MicroPython version (ESP8266)
+- [soft-iot-tatu-upython](https://github.com/WiserUFBA/soft-iot-tatu-upython) — MicroPython version (ESP8266, Raspberry Pi Pico W)
 - [docs/architecture.md](docs/architecture.md) — component architecture and design notes
