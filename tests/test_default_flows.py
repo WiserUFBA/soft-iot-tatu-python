@@ -3,7 +3,7 @@ minimal local MQTT broker, with fake sensors.
 
     python3 tests/test_default_flows.py
 
-Needs paho-mqtt in the same Python. Takes about 50 s. Exit code 1 on failure.
+Needs paho-mqtt in the same Python. Takes about 70 s. Exit code 1 on failure.
 """
 import json
 import os
@@ -39,6 +39,10 @@ def flameSensor():
             return int(f.read().strip())
     except (OSError, ValueError):
         return 0
+
+def ledActuator(value=None):
+    open("led_called.txt", "w").close()
+    return bool(value)
 '''
 
 PROFILE = [{"method": "FLOW", "time": {"collect": 1, "publish": 2}},
@@ -269,6 +273,46 @@ def main():
     check("unknown sensor publishes SENSOR_NOT_FOUND",
           any(e["code"] == "SENSOR_NOT_FOUND" for e in errs), str(errs))
     check("the next valid item still starts", len(events(res(t7))) == 1)
+    stop(p)
+    shutil.rmtree(d, ignore_errors=True)
+
+    print("== requests for the whole device (no sensor field), with an actuator in sensors")
+    d = make_node(broker.port, [{"method": "EVENT", "time": {"collect": 1}}], {
+        "sensors": [{"name": "temperatureSensor"}, {"name": "flameSensor"},
+                    {"name": "ledActuator", "actuator": True}]})
+
+    def data(since, method):
+        return [m["payload"]["sensors"] for m in res(since) if m["header"]["method"] == method]
+
+    def errors(since):
+        return [json.loads(x) for t, x in broker.messages(ERR) if t >= since]
+
+    def request(**msg):
+        broker.publish(REQ, json.dumps(msg).encode())
+
+    t8 = time.monotonic()
+    p = start(d)
+    time.sleep(4)
+    set_flame(d, 1)
+    time.sleep(2.5)
+    got = data(t8, "EVENT")
+    check("EVENT: all sensors first, then only the one that changed",
+          got == [[{"temperatureSensor": [25.0]}, {"flameSensor": [0]}], [{"flameSensor": [1]}]], str(got))
+    request(method="STOP", target="EVENT", sensor=DEV)
+    time.sleep(1.5)
+    set_temp_fail(d, True)
+    t9 = time.monotonic()
+    request(method="GET")
+    time.sleep(1.5)
+    check("GET with one failing sensor returns the others", data(t9, "GET") == [[{"flameSensor": [1]}]],
+          str(data(t9, "GET")))
+    check("GET publishes one error, with the name of the sensor", errors(t9) == [
+        {"code": "SENSOR_READ_ERROR", "message": "temperatureSensor: simulated read failure"}], str(errors(t9)))
+    check("the actuator is not called", not os.path.exists(os.path.join(d, "led_called.txt")))
+    request(method="POST", sensor="ledActuator", value=True)
+    time.sleep(1.5)
+    check("the actuator answers to its own name", [m["payload"] for m in res(t9) if m["header"]["method"] == "POST"]
+          == [{"value": True}])
     stop(p)
     shutil.rmtree(d, ignore_errors=True)
 

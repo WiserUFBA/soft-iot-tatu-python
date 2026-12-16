@@ -2,9 +2,9 @@
 
 CPython implementation of the TATU protocol for Linux single-board computers (Raspberry Pi, Intel Galileo, etc.).
 
-TATU is a lightweight IoT protocol built on top of MQTT that lets a gateway or broker send commands to devices to read sensors (GET, FLOW, EVENT) and write actuators (POST), and stop ongoing operations (STOP).
+TATU is a lightweight IoT protocol built on top of MQTT that lets a gateway or broker send commands to devices to read sensors (GET, FLOW, EVENT) and write actuators (POST), and stop ongoing operations (STOP). This implementation follows [version 1.2 of the specification](https://github.com/WiserUFBA/soft-iot-tatu-spec/blob/main/PROTOCOL.md).
 
-This implementation uses **paho-mqtt** with one subscriber client and per-task threads for FLOW and EVENT operations.
+It uses **paho-mqtt** with one subscriber client and per-task threads for FLOW and EVENT operations.
 
 ---
 
@@ -44,6 +44,12 @@ Edit `config.json`:
 }
 ```
 
+Optional key in the items of `sensors`: `"actuator": true` leaves the function out of the requests for the whole device, so a GET, FLOW or EVENT of all sensors does not call it. It only answers to its own name:
+
+```json
+{"type": "bool", "name": "ledActuator", "actuator": true}
+```
+
 #### Default flows (optional)
 
 Specified in [TATU v1.1, Default flows](https://github.com/WiserUFBA/soft-iot-tatu-spec/blob/main/PROTOCOL.md#default-flows).
@@ -62,7 +68,7 @@ Specified in [TATU v1.1, Default flows](https://github.com/WiserUFBA/soft-iot-ta
 - A FLOW or EVENT request for the same sensor replaces the default task, and STOP ends it, until the next boot.
 - Without `defaultFlows`, nothing starts until a request arrives.
 
-The end-to-end test runs `main.py` against a minimal local broker: `python3 tests/test_default_flows.py` (needs `paho-mqtt`).
+The end-to-end test runs `main.py` against a minimal local broker: `python3 tests/test_default_flows.py` (needs `paho-mqtt`). The rules of each request have unit tests with no dependencies: `python3 tests/test_tatu_requests.py`.
 
 #### Presence (HEARTBEAT)
 
@@ -120,7 +126,7 @@ Response:
 }
 ```
 
-Use `"sensor": "rpi4-grove-01"` (the device name) to read all sensors at once.
+Use `"sensor": "rpi4-grove-01"` (the device name), or leave `sensor` out, to read all sensors at once. If one of them fails, the response carries the others, and `SENSOR_READ_ERROR` (`<sensor>: <error>`) is published on `/ERR` for each one that failed. If all fail, there is no response.
 
 ---
 
@@ -144,6 +150,8 @@ Response (every `publish` seconds):
   "payload": {"sensors": [{"temperatureSensor": [24.2, 24.5, 24.5, 24.8, 24.5, 24.5]}]}
 }
 ```
+
+A read error does not end the task: the sample is left out of the batch, and `SENSOR_READ_ERROR` is published on `/ERR` once per sensor per batch.
 
 ---
 
@@ -185,6 +193,10 @@ Response every 30 s (only if changes occurred):
 }
 ```
 
+For the whole device (`sensor` with the device name, or absent), the initial response carries all the sensors, and each of the next ones only those that changed.
+
+A read error does not end the task: the sensor keeps its last value, and `SENSOR_READ_ERROR` is published on `/ERR` once, until the next good read.
+
 ---
 
 ### POST — actuator write
@@ -192,6 +204,8 @@ Response every 30 s (only if changes occurred):
 ```json
 {"method": "POST", "sensor": "ledActuator", "value": true}
 ```
+
+`sensor` is required and must be in `sensors`: POST never covers the whole device.
 
 Response:
 ```json
@@ -223,7 +237,7 @@ Published to `/ERR` when a request cannot be fulfilled:
 
 | Code | Cause |
 |---|---|
-| `SENSOR_NOT_FOUND` | Sensor name not in `config.json` |
+| `SENSOR_NOT_FOUND` | Sensor name not in `config.json`; POST without `sensor` or with the device name |
 | `INVALID_PARAMS` | Missing or invalid `time` fields; STOP without `sensor` |
 | `UNKNOWN_METHOD` | Unrecognised `method` value |
 | `STOP_NOT_FOUND` | STOP target task is not running |
