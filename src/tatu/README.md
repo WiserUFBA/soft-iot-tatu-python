@@ -46,6 +46,8 @@ Edit `config.json`:
 
 #### Default flows (optional)
 
+Specified in [TATU v1.1, Default flows](https://github.com/WiserUFBA/soft-iot-tatu-spec/blob/main/PROTOCOL.md#default-flows).
+
 `defaultFlows` lists FLOW or EVENT requests that the device starts by itself after the first successful connection to the broker, without any external request. Each item is exactly a TATU request payload; an item without `sensor` covers the whole device (one task with all sensors, same as `"sensor": "<deviceName>"`).
 
 ```json
@@ -63,6 +65,8 @@ Edit `config.json`:
 The end-to-end test runs `main.py` against a minimal local broker: `python3 tests/test_default_flows.py` (needs `paho-mqtt`).
 
 #### Presence (HEARTBEAT)
+
+Specified in [TATU v1.1, Presence](https://github.com/WiserUFBA/soft-iot-tatu-spec/blob/main/PROTOCOL.md#presence-heartbeat). TATU does not publish [HEALTH](https://github.com/WiserUFBA/soft-iot-tatu-spec/blob/main/PROTOCOL.md#health-health) here: on the Raspberry nodes, a separate service of iot-infrastructure does.
 
 After each connection to the broker, the device publishes on `{topicPrefix}{deviceName}/HEARTBEAT`, retained and with QoS 1:
 
