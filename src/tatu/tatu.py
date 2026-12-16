@@ -229,6 +229,8 @@ def main(data, msg, stop_event):
     if sensorName != deviceName:
         found = [s for s in sensorsList if s["name"] == sensorName]
         sensorsList = found
+    elif met == "POST":
+        sensorsList = []  # POST writes one actuator, by its own name: never the whole device
 
     print("-------------------------------------------------")
     print("| Topic: " + str(msg.topic))
