@@ -4,7 +4,7 @@ CPython implementation of the **TATU protocol** for Linux single-board computers
 
 TATU is a lightweight IoT protocol built on top of MQTT for reading sensors and writing actuators. See [soft-iot-tatu-spec](https://github.com/WiserUFBA/soft-iot-tatu-spec) for the full protocol specification.
 
-This implementation uses **paho-mqtt** with one subscriber client and per-task threads for FLOW and EVENT operations.
+This implementation uses **paho-mqtt** with a single connection to the broker, for requests and responses, and one thread per task in FLOW and EVENT operations.
 
 ---
 

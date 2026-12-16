@@ -1,12 +1,38 @@
-import paho.mqtt.client as pub
 import sensors
 import json
+import threading
 import time
 import traceback
 
 # You don't need to change this file. Just change sensors.py and config.json
 
 _NO_VALUE = object()  # marks a sample skipped because the sensor read failed
+
+
+class StopEvent(threading.Event):
+    """Ends a FLOW or EVENT task.
+
+    stop() and the publishes of the task exclude each other: when stop() returns,
+    the task publishes nothing else, even if it was in the middle of a read.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+
+    def stop(self):
+        with self._lock:
+            self.set()
+
+    def unless_stopped(self, publish, *args):
+        """Return what publish() returned, or True if the task was stopped."""
+        with self._lock:
+            return True if self.is_set() else publish(*args)
+
+
+def send(client, topic, obj):
+    """Publish on the connection shared by the whole device. False if it is down."""
+    return client.is_connected() and client.publish(topic, json.dumps(obj)).rc == 0
 
 
 class virtualSensor():
@@ -30,7 +56,10 @@ class virtualSensor():
         payload = {'code': code}
         if message:
             payload['message'] = message
-        self.pub_client.publish(self.topicError, json.dumps(payload))
+        self._publish(self.topicError, payload)
+
+    def _publish(self, topic, obj):
+        return self.stop_event.unless_stopped(send, self.pub_client, topic, obj)
 
     def _advance(self, deadline, period, now):
         diff = now - deadline
@@ -95,7 +124,7 @@ class virtualSensor():
                         "time": {"collect": self.collectTime, "publish": self.publishTime},
                     }
                     payload = {"sensors": [{n: list(v)} for n, v in sensor_dict.items()]}
-                    self.pub_client.publish(self.topic, json.dumps({"header": header, "payload": payload}))
+                    self._publish(self.topic, {"header": header, "payload": payload})
                     publish_deadline = self._advance(publish_deadline, self.publishTime, now)
                     for name in sensor_dict:
                         sensor_dict[name] = []
@@ -131,20 +160,25 @@ class virtualSensor():
 
             def publish(values):
                 payload = {"sensors": [{n: v} for n, v in values.items()]}
-                self.pub_client.publish(self.topic, json.dumps({"header": header, "payload": payload}))
+                return self._publish(self.topic, {"header": header, "payload": payload})
 
+            # Sem conexão, a mudança não se perde: sai na próxima coleta ou janela.
             # publica o valor inicial como referência (um sensor que falhou na leitura
             # inicial sai na primeira leitura boa, como mudança)
             initial = changes()
-            if initial:
-                publish({n: [v] for n, v in initial.items()})
+            if initial and not publish({n: [v] for n, v in initial.items()}):
+                last.clear()
 
             if self.publishTime == 0:
                 # modo imediato: publica na mudança
-                while not self.stop_event.wait(timeout=self.collectTime):
+                deadline = time.monotonic() + self.collectTime
+                while not self.stop_event.wait(timeout=max(0.0, deadline - time.monotonic())):
+                    deadline = self._advance(deadline, self.collectTime, time.monotonic())
+                    sent = dict(last)
                     changed = changes()
-                    if changed:
-                        publish({n: [v] for n, v in changed.items()})
+                    if changed and not publish({n: [v] for n, v in changed.items()}):
+                        last.clear()
+                        last.update(sent)
             else:
                 # modo janela: bufferiza mudanças, publica em lote
                 buf = {n: [] for n in names}
@@ -167,8 +201,7 @@ class virtualSensor():
 
                     if now >= publish_deadline:
                         window = {n: v for n, v in buf.items() if v}
-                        if window:
-                            publish(window)
+                        if window and publish(window):
                             buf = {n: [] for n in names}
                         publish_deadline = self._advance(publish_deadline, self.publishTime, now)
 
@@ -186,7 +219,7 @@ class virtualSensor():
             if values:
                 header = {"method": "GET", "device": self.deviceName, "sensor": self.sensorName}
                 payload = {"sensors": [{n: v} for n, v in values.items()]}
-                self.pub_client.publish(self.topic, json.dumps({"header": header, "payload": payload}))
+                self._publish(self.topic, {"header": header, "payload": payload})
         except Exception:
             print(traceback.format_exc())
             self._pub_err("SENSOR_READ_ERROR", f"Error reading {self.sensorName}")
@@ -201,25 +234,58 @@ class virtualSensor():
                 "sensor": self.sensorName,
                 "value": result,
             }
-            self.pub_client.publish(self.topic, json.dumps({"header": header, "payload": {"value": result}}))
+            self._publish(self.topic, {"header": header, "payload": {"value": result}})
         except Exception:
             print(traceback.format_exc())
             self._pub_err("SENSOR_READ_ERROR", f"Error in POST for {self.sensorName}")
 
 
-def on_disconnect(mqttc, obj, msg):
-    print("disconnected tatu!")
+def check_request(data, msgJson):
+    """Check a request against the device configuration.
+
+    Returns (sensors, collect, publish, error). `error` is None or the (code, message)
+    to publish on ERR; `collect` and `publish` are 0 in GET and POST.
+    """
+    deviceName = data["deviceName"]
+    sensors_cfg = data.get("sensors", [])
+    sensorName = msgJson.get("sensor", deviceName)
+    met = msgJson.get("method", "")
+
+    if sensorName != deviceName:
+        sensorsList = [s for s in sensors_cfg if s.get("name") == sensorName]
+    elif met == "POST":
+        sensorsList = []  # POST writes one actuator, by its own name: never the whole device
+    else:
+        # whole device: an actuator only answers to its own name
+        sensorsList = [s for s in sensors_cfg if not s.get("actuator")]
+    if not sensorsList:
+        return [], 0, 0, ("SENSOR_NOT_FOUND", sensorName)
+
+    if met not in ("FLOW", "EVENT"):
+        return sensorsList, 0, 0, None
+
+    time_cfg = msgJson.get("time", {})
+    try:
+        collect = int(time_cfg.get("collect", 1))
+        publish = int(time_cfg.get("publish", collect if met == "FLOW" else 0))
+    except Exception:
+        return sensorsList, 0, 0, ("INVALID_PARAMS", "Invalid time parameters")
+    error = None
+    if met == "FLOW":
+        if collect <= 0 or publish < collect:
+            error = ("INVALID_PARAMS", f"collect={collect} publish={publish}")
+    elif collect <= 0:
+        error = ("INVALID_PARAMS", "collect must be > 0")
+    elif publish > 0 and publish < collect:
+        error = ("INVALID_PARAMS", "publish must be >= collect")
+    return sensorsList, collect, publish, error
 
 
-def main(data, msg, stop_event):
-    mqttBroker = data["mqttBroker"]
-    mqttPort = data["mqttPort"]
-    mqttUsername = data["mqttUsername"]
-    mqttPassword = data["mqttPassword"]
+def main(data, msg, stop_event, client):
+    """Serve one request, publishing on `client`, the connection that received it."""
     deviceName = data["deviceName"]
     topic = data["topicPrefix"] + deviceName + data["topicRes"]
     topicError = data["topicPrefix"] + deviceName + data["topicErr"]
-    sensorsList = list(data["sensors"])
 
     try:
         msgJson = json.loads(msg.payload)
@@ -234,15 +300,6 @@ def main(data, msg, stop_event):
         print("Message missing 'method' field, ignoring.")
         return
 
-    if sensorName != deviceName:
-        found = [s for s in sensorsList if s["name"] == sensorName]
-        sensorsList = found
-    elif met == "POST":
-        sensorsList = []  # POST writes one actuator, by its own name: never the whole device
-    else:
-        # whole device: an actuator only answers to its own name
-        sensorsList = [s for s in sensorsList if not s.get("actuator")]
-
     print("-------------------------------------------------")
     print("| Topic: " + str(msg.topic))
     print("| Message: " + str(msg.payload))
@@ -250,70 +307,14 @@ def main(data, msg, stop_event):
 
     idP = met + "_" + deviceName + "_" + sensorName
 
-    pub_client = pub.Client(pub.CallbackAPIVersion.VERSION1, client_id="", clean_session=True, protocol=pub.MQTTv31)
-    pub_client.on_disconnect = on_disconnect
-    pub_client.username_pw_set(mqttUsername, mqttPassword)
-    pub_client.connect(mqttBroker, mqttPort, 60)
-    pub_client.loop_start()
-
-    def pub_err(code, message=''):
-        payload = {'code': code}
-        if message:
-            payload['message'] = message
-        pub_client.publish(topicError, json.dumps(payload))
-        time.sleep(0.3)
-
-    if not sensorsList:
-        pub_err("SENSOR_NOT_FOUND", sensorName)
-        pub_client.loop_stop()
+    sensorsList, collect, publish, error = check_request(data, msgJson)
+    if error:
+        send(client, topicError, {"code": error[0], "message": error[1]})
+        return
+    if met not in ("GET", "FLOW", "EVENT", "POST"):
         return
 
-    if met == "POST":
-        post_value = msgJson.get("value")
-        sensor = virtualSensor(idP, deviceName, sensorName, sensorsList, met,
-                                topic, topicError, pub_client, 0, 0, stop_event,
-                                post_value=post_value)
-    elif met == "GET":
-        sensor = virtualSensor(idP, deviceName, sensorName, sensorsList, met,
-                                topic, topicError, pub_client, 0, 0, stop_event)
-    elif met == "FLOW":
-        time_cfg = msgJson.get("time", {})
-        try:
-            collect = int(time_cfg.get("collect", 1))
-            publish = int(time_cfg.get("publish", collect))
-        except Exception:
-            pub_err("INVALID_PARAMS", "Invalid time parameters")
-            pub_client.loop_stop()
-            return
-        if collect <= 0 or publish < collect:
-            pub_err("INVALID_PARAMS", f"collect={collect} publish={publish}")
-            pub_client.loop_stop()
-            return
-        sensor = virtualSensor(idP, deviceName, sensorName, sensorsList, met,
-                                topic, topicError, pub_client, collect, publish, stop_event)
-    elif met == "EVENT":
-        time_cfg = msgJson.get("time", {})
-        try:
-            collect = int(time_cfg.get("collect", 1))
-            publish = int(time_cfg.get("publish", 0))
-        except Exception:
-            pub_err("INVALID_PARAMS", "Invalid time parameters")
-            pub_client.loop_stop()
-            return
-        if collect <= 0:
-            pub_err("INVALID_PARAMS", "collect must be > 0")
-            pub_client.loop_stop()
-            return
-        if publish > 0 and publish < collect:
-            pub_err("INVALID_PARAMS", "publish must be >= collect")
-            pub_client.loop_stop()
-            return
-        sensor = virtualSensor(idP, deviceName, sensorName, sensorsList, met,
-                                topic, topicError, pub_client, collect, publish, stop_event)
-    else:
-        pub_client.loop_stop()
-        return
-
+    sensor = virtualSensor(idP, deviceName, sensorName, sensorsList, met,
+                            topic, topicError, client, collect, publish, stop_event,
+                            post_value=msgJson.get("value"))
     sensor.run()
-    pub_client.loop_stop()
-    pub_client.disconnect()

@@ -31,7 +31,7 @@ def _offline_payload(obj):
     return json.dumps({"device": obj["deviceName"], "status": "error", "reason": "offline"})
 
 
-def start_default_flows(obj):
+def start_default_flows(mqttc, obj):
     """Start the FLOW/EVENT requests listed in config.json's defaultFlows.
 
     Each item is handled as if it had arrived on the REQ topic; an item without
@@ -47,7 +47,7 @@ def start_default_flows(obj):
             print("defaultFlows: ignoring item (only FLOW and EVENT): " + json.dumps(item))
             continue
         print("defaultFlows: starting " + json.dumps(item))
-        init_sensor(obj, item, _LocalRequest(topic, json.dumps(item).encode()))
+        init_sensor(mqttc, obj, item, _LocalRequest(topic, json.dumps(item).encode()))
     _default_flows_started = True
 
 
@@ -62,7 +62,7 @@ def on_connect(mqttc, obj, flags, rc):
         # Presence: "ok" retained replaces the "offline" Last Will left by a previous connection.
         mqttc.publish(_heartbeat_topic(obj), json.dumps({"device": obj["deviceName"], "status": "ok"}),
                       qos=1, retain=True)
-        start_default_flows(obj)
+        start_default_flows(mqttc, obj)
 
 
 def on_message(mqttc, obj, msg):
@@ -71,13 +71,15 @@ def on_message(mqttc, obj, msg):
     try:
         tatu_msg = json.loads(msg.payload)
     except Exception:
+        tatu_msg = None
+    if not isinstance(tatu_msg, dict):
         print("Invalid JSON payload, ignoring message.")
         return
     method = tatu_msg.get("method", "")
     if method == "STOP":
         stop_sensor(mqttc, obj, tatu_msg)
     elif method in ("GET", "FLOW", "EVENT", "POST"):
-        init_sensor(obj, tatu_msg, msg)
+        init_sensor(mqttc, obj, tatu_msg, msg)
     else:
         topicError = obj["topicPrefix"] + obj["deviceName"] + obj["topicErr"]
         mqttc.publish(topicError, json.dumps({"code": "UNKNOWN_METHOD", "message": method}))
@@ -90,18 +92,22 @@ def on_disconnect(mqttc, obj, rc):
         print(f"Unexpected disconnect (rc={rc}), reconnecting...")
 
 
-def init_sensor(obj, tatu_msg, msg):
+def init_sensor(mqttc, obj, tatu_msg, msg):
     import tatu
     sensor_name = tatu_msg.get("sensor", obj["deviceName"])
     thread_id = _make_thread_id(tatu_msg["method"], obj["deviceName"], sensor_name)
-    stop_event = threading.Event()
-    t = threading.Thread(target=tatu.main, args=(obj, msg, stop_event), name=thread_id, daemon=True)
-    with _threads_lock:
-        existing = _threads.pop(thread_id, None)
-        if existing:
-            _, old_stop = existing
-            old_stop.set()
-        _threads[thread_id] = (t, stop_event)
+    stop_event = tatu.StopEvent()
+    t = threading.Thread(target=tatu.main, args=(obj, msg, stop_event, mqttc), name=thread_id, daemon=True)
+    # Only a valid FLOW or EVENT is a task: it replaces the previous one and can be
+    # stopped. GET, POST and an invalid request (tatu.main publishes its error) just
+    # answer and end, without touching the task in progress.
+    if tatu_msg["method"] in ("FLOW", "EVENT") and tatu.check_request(obj, tatu_msg)[-1] is None:
+        with _threads_lock:
+            existing = _threads.pop(thread_id, None)
+            if existing:
+                _, old_stop = existing
+                old_stop.stop()
+            _threads[thread_id] = (t, stop_event)
     t.start()
     _cleanup_threads()
 
@@ -118,7 +124,7 @@ def stop_sensor(mqttc, obj, tatu_msg):
         entry = _threads.pop(thread_id, None)
     if entry:
         t, stop_event = entry
-        stop_event.set()
+        stop_event.stop()
         print(f"Stopping thread {thread_id}")
     else:
         mqttc.publish(topicError, json.dumps({"code": "STOP_NOT_FOUND", "message": f"{target_method} not found for sensor: {sensor_name}"}))
@@ -155,7 +161,15 @@ while True:
 
     try:
         sub_client.connect(mqttBroker, mqttPort, 60)
-        sub_client.loop_forever()
+        break
     except Exception:
         print("Broker unreachable on " + mqttBroker + " URL!")
         sleep(5)
+
+# Every task publishes on this same connection, so the presence also covers the data.
+# The paho network thread is the only one that writes to the socket (with loop_forever()
+# here, each task would write to it directly), and it reconnects by itself. loop_start()
+# does nothing while that thread runs, and starts it again if an exception ended it.
+while True:
+    sub_client.loop_start()
+    sleep(5)

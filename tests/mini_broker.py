@@ -3,7 +3,7 @@
 Records every PUBLISH in `log` as (time, topic, payload), keeps the last
 retained payload of each topic in `retained`, publishes the Last Will of a
 connection that ends without DISCONNECT and can drop the connection of a
-client id (`drop`) to simulate a network failure.
+client id (`drop`) or refuse new ones (`refuse`) to simulate a network failure.
 Pass port 0 to pick a free port; the chosen one is in `port`.
 """
 import socket
@@ -64,6 +64,7 @@ class MiniBroker:
         self.log = []
         self.retained = {}
         self._lock = threading.Lock()
+        self._refuse = False
         self._clients = {}  # sock -> {"id": str, "subs": [filters]}
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -78,6 +79,9 @@ class MiniBroker:
                 sock, _ = self._srv.accept()
             except OSError:
                 return
+            if self._refuse:
+                sock.close()
+                continue
             with self._lock:
                 self._clients[sock] = {"id": "", "subs": [], "will": None}
             threading.Thread(target=self._serve, args=(sock,), daemon=True).start()
@@ -168,6 +172,10 @@ class MiniBroker:
                 pass
             s.close()
         return len(socks)
+
+    def refuse(self, on):
+        """Refuse new connections, without touching the ones that are open."""
+        self._refuse = on
 
     def client_ids(self):
         with self._lock:

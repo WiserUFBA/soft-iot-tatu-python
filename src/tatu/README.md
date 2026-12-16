@@ -4,7 +4,7 @@ CPython implementation of the TATU protocol for Linux single-board computers (Ra
 
 TATU is a lightweight IoT protocol built on top of MQTT that lets a gateway or broker send commands to devices to read sensors (GET, FLOW, EVENT) and write actuators (POST), and stop ongoing operations (STOP). This implementation follows [version 1.2 of the specification](https://github.com/WiserUFBA/soft-iot-tatu-spec/blob/main/PROTOCOL.md).
 
-It uses **paho-mqtt** with one subscriber client and per-task threads for FLOW and EVENT operations.
+It uses **paho-mqtt** with a single connection to the broker, for requests and responses, and one thread per task in FLOW and EVENT operations.
 
 ---
 
@@ -80,7 +80,7 @@ After each connection to the broker, the device publishes on `{topicPrefix}{devi
 {"device": "rpi4-grove-01", "status": "ok"}
 ```
 
-On the same connection it leaves a Last Will on the same topic, also retained and with QoS 1:
+The same connection carries the requests, the responses and the data of the tasks, so `ok` covers them all. On it the device leaves a Last Will on the same topic, also retained and with QoS 1:
 
 ```json
 {"device": "rpi4-grove-01", "status": "error", "reason": "offline"}
@@ -152,6 +152,8 @@ Response (every `publish` seconds):
 ```
 
 A read error does not end the task: the sample is left out of the batch, and `SENSOR_READ_ERROR` is published on `/ERR` once per sensor per batch.
+
+A batch has no limit of samples. EVENT in windowed mode keeps at most 30 changes per sensor per window ([buffer limits](https://github.com/WiserUFBA/soft-iot-tatu-spec/blob/main/PROTOCOL.md#buffer-limits)).
 
 ---
 

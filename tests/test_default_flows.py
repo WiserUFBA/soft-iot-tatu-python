@@ -3,7 +3,7 @@ minimal local MQTT broker, with fake sensors.
 
     python3 tests/test_default_flows.py
 
-Needs paho-mqtt in the same Python. Takes about 70 s. Exit code 1 on failure.
+Needs paho-mqtt in the same Python. Takes about 80 s. Exit code 1 on failure.
 """
 import json
 import os
@@ -27,8 +27,11 @@ FAILS = []
 
 SENSORS = '''
 import os
+import time
 
 def temperatureSensor():
+    if os.path.exists("temp_slow.txt"):
+        time.sleep(1)
     if os.path.exists("temp_fail.txt"):
         raise RuntimeError("simulated read failure")
     return 25.0
@@ -182,6 +185,66 @@ def main():
     check("no repeated EVENT initial value after reconnection", events(res(t2)) == [])
     n = len(flows(res(t2)))
     check("FLOW keeps the same rate (%d messages in ~4 s)" % n, 1 <= n <= 3)
+
+    print("== invalid requests do not touch the tasks in progress")
+    t_i = time.monotonic()
+    broker.publish(REQ, json.dumps({"method": "FLOW", "time": {"collect": 5, "publish": 2}}).encode())
+    broker.publish(REQ, json.dumps({"method": "FLOW", "time": {"collect": 0}}).encode())
+    broker.publish(REQ, json.dumps({"method": "EVENT", "sensor": "flameSensor", "time": {"collect": 0}}).encode())
+    time.sleep(1)
+    set_flame(d, 1)
+    time.sleep(4)
+    set_flame(d, 0)
+    time.sleep(1.5)
+    errs = [json.loads(x) for t, x in broker.messages(ERR) if t >= t_i]
+    check("each one publishes INVALID_PARAMS once", [e["code"] for e in errs] == ["INVALID_PARAMS"] * 3, str(errs))
+    n = len(flows(res(t_i + 1)))
+    check("the default FLOW goes on (%d messages in 5.5 s)" % n, n >= 2)
+    vals = [x["payload"]["sensors"][0]["flameSensor"][0] for x in events(res(t_i))]
+    check("the default EVENT goes on (%s)" % vals, vals == [1, 0])
+
+    print("== requests that arrive during a read")
+    open(os.path.join(d, "temp_slow.txt"), "w").close()
+    t_g = time.monotonic()
+    for _ in range(2):
+        broker.publish(REQ, json.dumps({"method": "GET", "sensor": "temperatureSensor"}).encode())
+        time.sleep(0.3)
+    time.sleep(2.5)
+    n = len([m for m in res(t_g) if m["header"]["method"] == "GET"])
+    check("two GET of the same sensor are both answered (%d)" % n, n == 2)
+    os.remove(os.path.join(d, "temp_slow.txt"))
+    time.sleep(1.5)
+
+    print("== one connection for requests, answers and tasks")
+    check("the device has a single connection", broker.client_ids() == [DEV + "_sub"], str(broker.client_ids()))
+    broker.refuse(True)
+    t_n = time.monotonic()
+    broker.publish(REQ, json.dumps({"method": "GET", "sensor": "temperatureSensor"}).encode())
+    time.sleep(1)
+    n = len([m for m in res(t_n) if m["header"]["method"] == "GET"])
+    check("a GET is answered even if the broker refuses new connections", n == 1)
+    broker.refuse(False)
+    for payload in (b"[]", b"1", b"{"):
+        broker.publish(REQ, payload)
+    time.sleep(2.5)
+    check("a payload that is not a JSON object is ignored",
+          "Traceback" not in stdout(d).split("ignoring message.")[-1] and broker.client_ids() == [DEV + "_sub"])
+
+    print("== flame changes while the broker is out of reach")
+    broker.refuse(True)
+    broker.drop(DEV + "_sub")
+    time.sleep(1)
+    set_flame(d, 1)
+    time.sleep(3)
+    broker.refuse(False)
+    t_f = time.monotonic()
+    time.sleep(12)
+    vals = [x["payload"]["sensors"][0]["flameSensor"][0] for x in events(res(t_f))]
+    check("the change is published when the connection is back (%s)" % vals, vals == [1])
+    n = len(flows(res(t_f)))
+    check("and the FLOW goes on (%d messages)" % n, n >= 2)
+    set_flame(d, 0)
+    time.sleep(2)
 
     print("== external request and STOP over the default task")
     t3 = time.monotonic()
