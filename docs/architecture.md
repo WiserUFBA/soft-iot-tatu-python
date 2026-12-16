@@ -115,7 +115,7 @@ Deadlines advance from their previous value (not from current time), so accumula
 ## Known limitations
 
 - Each GET/FLOW/EVENT/POST opens its own `pub_client` MQTT connection to the broker — one connection per active operation.
-- Sensor exceptions publish a `SENSOR_READ_ERROR` code; detail appears only in the process log.
+- An exception in a POST publishes `SENSOR_READ_ERROR` with the actuator name only; the detail appears in the process log.
 - Sensor functions in `sensorsExamples/` may depend on library versions different from what is currently installed — validate before reuse.
 
 ---

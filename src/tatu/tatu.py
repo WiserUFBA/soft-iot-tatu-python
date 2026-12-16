@@ -49,11 +49,11 @@ class virtualSensor():
         print("Stopping thread " + self.processID)
 
     def _read_sensor(self, name, failed):
-        """Read one sensor for a FLOW or EVENT task.
+        """Read one sensor for GET, FLOW or EVENT.
 
-        A read error never ends the task (the protocol says FLOW and EVENT run
-        until STOP): the sample is skipped and SENSOR_READ_ERROR is published,
-        once per sensor until `failed` is cleared by the caller.
+        A read error hides no other sensor and never ends a task (FLOW and EVENT
+        run until STOP): the sample is skipped and SENSOR_READ_ERROR is published,
+        once per sensor until the caller takes the name out of `failed`.
         """
         try:
             return getattr(sensors, name)()
@@ -107,38 +107,47 @@ class virtualSensor():
 
     def buildEventAnswerDevice(self):
         try:
-            failed = set()  # cleared on the next successful read
-            value = self._read_sensor(self.sensorName, failed)
+            names = [x["name"] for x in self.sensorsList]
+            last = {}  # last good value of each sensor
+            failed = set()  # sensors already reported, until their next good read
             header = {
                 "method": "EVENT",
                 "device": self.deviceName,
                 "sensor": self.sensorName,
                 "time": {"collect": self.collectTime, "publish": self.publishTime},
             }
-            # publica valor inicial como referência (se a leitura inicial falhou,
-            # a primeira leitura boa é publicada como mudança)
-            if value is not _NO_VALUE:
-                self.pub_client.publish(self.topic, json.dumps({
-                    "header": header,
-                    "payload": {"sensors": [{self.sensorName: [value]}]},
-                }))
+
+            def changes():
+                # {sensor: value} of those that changed; the first good read counts
+                changed = {}
+                for name in names:
+                    value = self._read_sensor(name, failed)
+                    if value is _NO_VALUE:
+                        continue
+                    failed.discard(name)
+                    if name not in last or value != last[name]:
+                        last[name] = changed[name] = value
+                return changed
+
+            def publish(values):
+                payload = {"sensors": [{n: v} for n, v in values.items()]}
+                self.pub_client.publish(self.topic, json.dumps({"header": header, "payload": payload}))
+
+            # publica o valor inicial como referência (um sensor que falhou na leitura
+            # inicial sai na primeira leitura boa, como mudança)
+            initial = changes()
+            if initial:
+                publish({n: [v] for n, v in initial.items()})
 
             if self.publishTime == 0:
                 # modo imediato: publica na mudança
                 while not self.stop_event.wait(timeout=self.collectTime):
-                    aux = self._read_sensor(self.sensorName, failed)
-                    if aux is _NO_VALUE:
-                        continue
-                    failed.clear()
-                    if aux != value:
-                        value = aux
-                        self.pub_client.publish(self.topic, json.dumps({
-                            "header": header,
-                            "payload": {"sensors": [{self.sensorName: [value]}]},
-                        }))
+                    changed = changes()
+                    if changed:
+                        publish({n: [v] for n, v in changed.items()})
             else:
                 # modo janela: bufferiza mudanças, publica em lote
-                buf = []
+                buf = {n: [] for n in names}
                 collect_deadline = time.monotonic() + self.collectTime
                 publish_deadline = time.monotonic() + self.publishTime
 
@@ -151,22 +160,16 @@ class virtualSensor():
                     now = time.monotonic()
 
                     if now >= collect_deadline:
-                        aux = self._read_sensor(self.sensorName, failed)
-                        if aux is not _NO_VALUE:
-                            failed.clear()
-                            if aux != value:
-                                value = aux
-                                if len(buf) < 30:
-                                    buf.append(value)
+                        for name, value in changes().items():
+                            if len(buf[name]) < 30:
+                                buf[name].append(value)
                         collect_deadline = self._advance(collect_deadline, self.collectTime, now)
 
                     if now >= publish_deadline:
-                        if buf:
-                            self.pub_client.publish(self.topic, json.dumps({
-                                "header": header,
-                                "payload": {"sensors": [{self.sensorName: list(buf)}]},
-                            }))
-                            buf = []
+                        window = {n: v for n, v in buf.items() if v}
+                        if window:
+                            publish(window)
+                            buf = {n: [] for n in names}
                         publish_deadline = self._advance(publish_deadline, self.publishTime, now)
 
         except Exception:
@@ -175,10 +178,15 @@ class virtualSensor():
 
     def buildGetAnswerDevice(self):
         try:
-            sensor_dict = {x["name"]: [getattr(sensors, x["name"])()] for x in self.sensorsList}
-            header = {"method": "GET", "device": self.deviceName, "sensor": self.sensorName}
-            payload = {"sensors": [{n: v} for n, v in sensor_dict.items()]}
-            self.pub_client.publish(self.topic, json.dumps({"header": header, "payload": payload}))
+            values = {}
+            for x in self.sensorsList:
+                value = self._read_sensor(x["name"], set())
+                if value is not _NO_VALUE:
+                    values[x["name"]] = [value]
+            if values:
+                header = {"method": "GET", "device": self.deviceName, "sensor": self.sensorName}
+                payload = {"sensors": [{n: v} for n, v in values.items()]}
+                self.pub_client.publish(self.topic, json.dumps({"header": header, "payload": payload}))
         except Exception:
             print(traceback.format_exc())
             self._pub_err("SENSOR_READ_ERROR", f"Error reading {self.sensorName}")
@@ -231,6 +239,9 @@ def main(data, msg, stop_event):
         sensorsList = found
     elif met == "POST":
         sensorsList = []  # POST writes one actuator, by its own name: never the whole device
+    else:
+        # whole device: an actuator only answers to its own name
+        sensorsList = [s for s in sensorsList if not s.get("actuator")]
 
     print("-------------------------------------------------")
     print("| Topic: " + str(msg.topic))
