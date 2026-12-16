@@ -153,6 +153,8 @@ Response (every `publish` seconds):
 
 A read error does not end the task: the sample is left out of the batch, and `SENSOR_READ_ERROR` is published on `/ERR` once per sensor per batch.
 
+A batch has no limit of samples. EVENT in windowed mode keeps at most 30 changes per sensor per window ([buffer limits](https://github.com/WiserUFBA/soft-iot-tatu-spec/blob/main/PROTOCOL.md#buffer-limits)).
+
 ---
 
 ### EVENT — change detection

@@ -9,6 +9,7 @@ import io
 import json
 import os
 import sys
+import threading
 import types
 import unittest
 
@@ -45,20 +46,21 @@ class Clock:
         pass
 
 
-class Stop:
-    """Replaces the stop event of a task: each wait() advances the clock, and the task
+def make_stop(tatu, clock, values, seconds, script):
+    """The stop event of a task, with a fake wait(): it advances the clock, and the task
     ends after `seconds`. `script` maps a time to the sensor values that change then."""
+    script = dict(script)
 
-    def __init__(self, clock, values, seconds, script):
-        self.clock, self.values, self.end, self.script = clock, values, seconds, dict(script)
+    class Stop(tatu.StopEvent):
+        def wait(self, timeout=None):
+            clock.now += timeout
+            if self.is_set() or clock.now > seconds:
+                return True
+            for at in [x for x in script if x <= clock.now]:
+                values.update(script.pop(at))
+            return False
 
-    def wait(self, timeout):
-        self.clock.now += timeout
-        if self.clock.now > self.end:
-            return True
-        for at in [x for x in self.script if x <= self.clock.now]:
-            self.values.update(self.script.pop(at))
-        return False
+    return Stop()
 
 
 def fake_modules():
@@ -74,10 +76,14 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.v = {"temperatureSensor": 25.0, "flameSensor": 0}
         self.calls = []
+        self.reads = []  # times of the reads
+        self.on_read = lambda: None
         s = types.ModuleType("sensors")
 
         def sensor(name):
             def f():
+                self.reads.append(round(self.clock.now, 3))
+                self.on_read()
                 if isinstance(self.v[name], Exception):
                     raise self.v[name]
                 return self.v[name]
@@ -102,7 +108,8 @@ class Base(unittest.TestCase):
     def req(self, _seconds=0, _script=(), **msg):
         LOG.clear()
         self.clock.now = 0.0
-        stop = Stop(self.clock, self.v, _seconds, _script)
+        self.reads.clear()
+        self.stop = stop = make_stop(self.t, self.clock, self.v, _seconds, _script)
         request = types.SimpleNamespace(topic="dev/rpi-test/REQ", payload=json.dumps(msg).encode())
         with contextlib.redirect_stdout(io.StringIO()):
             self.t.main(self.cfg, request, stop)
@@ -249,6 +256,73 @@ class Event(Base):
         log = self.req(_seconds=4, _script={2: {"flameSensor": 0}}, method="EVENT", time={"collect": 1})
         self.assertEqual(self.errors(log), ["flameSensor: x"])
         self.assertEqual(self.data(log), [[{"temperatureSensor": [25.0]}], [{"flameSensor": [0]}]])
+
+
+class Schedule(Base):
+    """The read time does not shift the schedule, in any of the three loops."""
+
+    def slow(self, seconds):
+        def advance():
+            self.clock.now += seconds
+        self.on_read = advance
+
+    def test_no_drift(self):
+        self.slow(0.1)
+        for request in ({"method": "FLOW", "time": {"collect": 1, "publish": 2}},
+                        {"method": "EVENT", "time": {"collect": 1, "publish": 2}},
+                        {"method": "EVENT", "time": {"collect": 1}}):
+            self.req(_seconds=20, sensor="flameSensor", **request)
+            reads = self.reads[1:] if request["method"] == "EVENT" else self.reads  # initial value
+            self.assertEqual([round(b - a, 3) for a, b in zip(reads, reads[1:])], [1.0] * (len(reads) - 1), request)
+            self.assertGreaterEqual(len(reads), 19)
+
+    def test_missed_deadlines_are_skipped(self):
+        self.req(method="GET", sensor="flameSensor")  # nothing to skip: only warms up
+        slow = iter([2.5])
+        self.on_read = lambda: setattr(self.clock, "now", self.clock.now + (next(slow, 0) if self.clock.now >= 3 else 0))
+        self.req(_seconds=9, method="EVENT", sensor="flameSensor", time={"collect": 1})
+        self.assertEqual(self.reads, [0.0, 1.0, 2.0, 3.0, 5.5, 6.0, 7.0, 8.0, 9.0])
+
+
+class StopDuringARead(Base):
+    def test_nothing_is_published_after_the_stop(self):
+        for request in ({"method": "FLOW", "time": {"collect": 1, "publish": 1}},
+                        {"method": "EVENT", "time": {"collect": 1}},
+                        {"method": "EVENT", "time": {"collect": 1, "publish": 1}}):
+            for value in (7, RuntimeError("x")):  # data and error
+                self.v["flameSensor"] = 0
+
+                def stop_at_3():
+                    if self.clock.now >= 3:
+                        self.v["flameSensor"] = value
+                        self.stop.stop()
+                self.on_read = stop_at_3
+                log = self.req(_seconds=9, sensor="flameSensor", **request)
+                self.assertEqual(self.errors(log), [], request)
+                self.assertNotIn([{"flameSensor": [7]}], self.data(log), request)
+                self.assertEqual(len(log), 2 if request["method"] == "FLOW" else 1, request)
+
+    def test_stop_waits_for_the_publish_in_progress(self):
+        stop, order = self.t.StopEvent(), []
+        publishing, go_on = threading.Event(), threading.Event()
+
+        def publish():
+            publishing.set()
+            go_on.wait(5)
+            order.append("published")
+
+        task = threading.Thread(target=stop.unless_stopped, args=(publish,))
+        task.start()
+        publishing.wait(5)
+        stopper = threading.Thread(target=lambda: (stop.stop(), order.append("stopped")))
+        stopper.start()
+        stopper.join(0.2)
+        self.assertTrue(stopper.is_alive())
+        go_on.set()
+        task.join(5)
+        stopper.join(5)
+        stop.unless_stopped(order.append, "late")
+        self.assertEqual(order, ["published", "stopped"])
 
 
 if __name__ == "__main__":

@@ -28,8 +28,9 @@ The main process of the node:
 - connects to the MQTT broker
 - subscribes to the device's request topic (`{topicPrefix}{deviceName}{topicReq}/#`)
 - receives JSON messages
-- handles STOP by signaling the target operation's `threading.Event`
+- handles STOP by signaling the target task's `StopEvent`
 - creates one daemon thread per TATU operation (GET, FLOW, EVENT, POST)
+- keeps the FLOW and EVENT tasks in progress: a valid request for the same sensor replaces the previous task; an invalid one only publishes its error
 
 ### `tatu.py`
 
@@ -39,7 +40,7 @@ Contains the protocol operation logic:
 - `FLOW` — periodic collection and publish with drift-free deadline advancement
 - `EVENT` — publish on value change; immediate mode (`publish=0`) and windowed mode (`publish>0`)
 - `POST` — write value to an actuator and publish confirmation
-- `STOP` — stop a running FLOW or EVENT task via `threading.Event`
+- `STOP` — stop a running FLOW or EVENT task via `StopEvent`: after the STOP, the task publishes nothing else, even if it was in the middle of a read
 
 ### `sensors.py`
 

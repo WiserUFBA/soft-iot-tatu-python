@@ -94,14 +94,18 @@ def init_sensor(obj, tatu_msg, msg):
     import tatu
     sensor_name = tatu_msg.get("sensor", obj["deviceName"])
     thread_id = _make_thread_id(tatu_msg["method"], obj["deviceName"], sensor_name)
-    stop_event = threading.Event()
+    stop_event = tatu.StopEvent()
     t = threading.Thread(target=tatu.main, args=(obj, msg, stop_event), name=thread_id, daemon=True)
-    with _threads_lock:
-        existing = _threads.pop(thread_id, None)
-        if existing:
-            _, old_stop = existing
-            old_stop.set()
-        _threads[thread_id] = (t, stop_event)
+    # Only a valid FLOW or EVENT is a task: it replaces the previous one and can be
+    # stopped. GET, POST and an invalid request (tatu.main publishes its error) just
+    # answer and end, without touching the task in progress.
+    if tatu_msg["method"] in ("FLOW", "EVENT") and tatu.check_request(obj, tatu_msg)[-1] is None:
+        with _threads_lock:
+            existing = _threads.pop(thread_id, None)
+            if existing:
+                _, old_stop = existing
+                old_stop.stop()
+            _threads[thread_id] = (t, stop_event)
     t.start()
     _cleanup_threads()
 
@@ -118,7 +122,7 @@ def stop_sensor(mqttc, obj, tatu_msg):
         entry = _threads.pop(thread_id, None)
     if entry:
         t, stop_event = entry
-        stop_event.set()
+        stop_event.stop()
         print(f"Stopping thread {thread_id}")
     else:
         mqttc.publish(topicError, json.dumps({"code": "STOP_NOT_FOUND", "message": f"{target_method} not found for sensor: {sensor_name}"}))
