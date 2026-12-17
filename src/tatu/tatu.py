@@ -240,6 +240,13 @@ class virtualSensor():
             self._pub_err("SENSOR_READ_ERROR", f"Error in POST for {self.sensorName}")
 
 
+def whole_seconds(value):
+    """Return a period as an int. 5.0 is 5; a fraction, a string or a boolean is refused."""
+    if type(value) not in (int, float) or value != int(value):
+        raise ValueError(value)
+    return int(value)
+
+
 def check_request(data, msgJson):
     """Check a request against the device configuration.
 
@@ -266,8 +273,8 @@ def check_request(data, msgJson):
 
     time_cfg = msgJson.get("time", {})
     try:
-        collect = int(time_cfg.get("collect", 1))
-        publish = int(time_cfg.get("publish", collect if met == "FLOW" else 0))
+        collect = whole_seconds(time_cfg.get("collect", 1))
+        publish = whole_seconds(time_cfg.get("publish", collect if met == "FLOW" else 0))
     except Exception:
         return sensorsList, 0, 0, ("INVALID_PARAMS", "Invalid time parameters")
     error = None
@@ -276,8 +283,8 @@ def check_request(data, msgJson):
             error = ("INVALID_PARAMS", f"collect={collect} publish={publish}")
     elif collect <= 0:
         error = ("INVALID_PARAMS", "collect must be > 0")
-    elif publish > 0 and publish < collect:
-        error = ("INVALID_PARAMS", "publish must be >= collect")
+    elif publish != 0 and publish < collect:
+        error = ("INVALID_PARAMS", "publish must be 0 or >= collect")
     return sensorsList, collect, publish, error
 
 

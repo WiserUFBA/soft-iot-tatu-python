@@ -134,7 +134,7 @@ Use `"sensor": "rpi4-grove-01"` (the device name), or leave `sensor` out, to rea
 
 Collects values every `collect` seconds and publishes a batch every `publish` seconds.
 
-**Constraints:** `collect` and `publish` must be positive integers, and `publish` ≥ `collect`.
+**Constraints:** `collect` and `publish` must be positive integers, and `publish` ≥ `collect` ([time values](https://github.com/WiserUFBA/soft-iot-tatu-spec/blob/main/PROTOCOL.md#time-values)). `1.9`, `"5"` and `true` are refused; `5.0` is 5. There is no maximum period.
 
 ```json
 {"method": "FLOW", "sensor": "temperatureSensor", "time": {"collect": 5, "publish": 30}}
@@ -161,7 +161,7 @@ A batch has no limit of samples. EVENT in windowed mode keeps at most 30 changes
 
 Polls the sensor every `collect` seconds and publishes when the value changes. The current value is published immediately on creation as a reference baseline.
 
-**Constraints:** `collect` must be a positive integer and `publish` (if given) must be ≥ `collect`.
+**Constraints:** `collect` must be a positive integer and `publish` (if given) must be `0` or an integer ≥ `collect`.
 
 #### Immediate mode (`publish` omitted or `0`)
 
