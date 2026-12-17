@@ -19,6 +19,21 @@ DEV = "rpi-test"
 RES, ERR = "dev/rpi-test/RES", "dev/rpi-test/ERR"
 LOG = []
 
+# `time` of FLOW and EVENT: whole seconds. 5.0 is 5; nothing is truncated or converted.
+REFUSED = [
+    ("FLOW", {"collect": 1.9, "publish": 5}), ("FLOW", {"collect": 2, "publish": 5.9}),
+    ("FLOW", {"collect": "2", "publish": 5}), ("FLOW", {"collect": 2, "publish": "5"}),
+    ("FLOW", {"collect": True, "publish": 5}), ("FLOW", {"collect": None}),
+    ("FLOW", {"collect": [2]}), ("FLOW", {"collect": float("inf")}), ("FLOW", {"collect": float("nan")}),
+    ("FLOW", {"collect": 0}), ("FLOW", {"collect": -1, "publish": 5}), ("FLOW", {"collect": 5, "publish": 2}),
+    ("EVENT", {"collect": 1.5}), ("EVENT", {"collect": 1, "publish": 0.5}), ("EVENT", {"collect": 1, "publish": False}),
+    ("EVENT", {"collect": 1, "publish": -1}), ("EVENT", {"collect": 5, "publish": 2}), ("EVENT", {"collect": 0}),
+]
+ACCEPTED = [  # request, (collect, publish)
+    ("FLOW", {}, (1, 1)), ("FLOW", {"collect": 5}, (5, 5)), ("FLOW", {"collect": 5.0, "publish": 10.0}, (5, 10)),
+    ("EVENT", {}, (1, 0)), ("EVENT", {"collect": 2, "publish": 0}, (2, 0)), ("EVENT", {"collect": 2.0, "publish": 4}, (2, 4)),
+]
+
 
 class Client:
     """The connection of the device: down from `down[0]` to `down[1]` seconds."""
@@ -345,6 +360,27 @@ class StopDuringARead(Base):
         stopper.join(5)
         stop.unless_stopped(order.append, "late")
         self.assertEqual(order, ["published", "stopped"])
+
+
+class Times(Base):
+    def check(self, method, time_cfg):
+        data = {"deviceName": DEV, "sensors": [{"name": "temperatureSensor"}]}
+        return self.t.check_request(data, {"method": method, "sensor": "temperatureSensor", "time": time_cfg})[1:]
+
+    def test_refused(self):
+        for method, time_cfg in REFUSED:
+            with self.subTest(method=method, time=time_cfg):
+                error = self.check(method, time_cfg)[2]
+                self.assertEqual(error and error[0], "INVALID_PARAMS")
+
+    def test_accepted(self):
+        for method, time_cfg, periods in ACCEPTED:
+            with self.subTest(method=method, time=time_cfg):
+                self.assertEqual(self.check(method, time_cfg), (*periods, None))
+                self.assertTrue(all(type(x) is int for x in self.check(method, time_cfg)[:2]))
+
+    def test_no_maximum(self):
+        self.assertEqual(self.check("FLOW", {"collect": 60, "publish": 604800}), (60, 604800, None))
 
 
 if __name__ == "__main__":
